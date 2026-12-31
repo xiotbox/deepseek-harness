@@ -13,4 +13,5 @@ export default defineConfig({
   fixedExtension: false,
   dts: false,
   clean: false,
+  copy: [{ from: 'src/python/sitecustomize.py', to: 'lib/python' }],
 })

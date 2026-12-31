@@ -630,6 +630,10 @@ describe('sandbox escalation through ctx.approval', () => {
     expect(schema.description).toContain('workspace-write stays in FullLanguage')
     expect(schema.description).toContain('In both confined modes, programs cannot open named pipes')
     expect(schema.description).toContain('fails with EPERM')
+    expect(schema.description).toContain('--test-isolation=none')
+    expect(schema.description).toContain('--pool=threads')
+    expect(schema.description).toContain('stdio: \'inherit\'')
+    expect(schema.description).toContain('Do not escalate for this')
 
     for (const args of [
       { command: 'Write-Output ok', description: 'd', sandbox_permissions: 'workspace-write' },

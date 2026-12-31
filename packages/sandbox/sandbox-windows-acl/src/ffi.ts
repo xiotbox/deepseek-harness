@@ -130,6 +130,15 @@ export function encodeUint32(slot: NativePtr, value: number): void {
 }
 
 /**
+ * Copy a byte block into a native allocation at offset zero.
+ * @param ptr - destination native pointer.
+ * @param bytes - bytes to write (a Node Buffer or Uint8Array).
+ */
+export function encodeBytes(ptr: NativePtr, bytes: Uint8Array): void {
+  requireKoffi().encode(ptr, 'uint8', bytes, bytes.length)
+}
+
+/**
  * Return a Koffi pointer's numeric address for struct packing.
  * @param ptr - native pointer.
  * @returns pointer address.

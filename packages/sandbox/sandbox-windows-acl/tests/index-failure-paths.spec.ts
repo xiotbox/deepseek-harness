@@ -223,6 +223,44 @@ describe('AclSandbox constructor validation', () => {
       mode: 'workspace-write',
     })).toThrow(/temp write SID requires a temp directory/u)
   })
+
+  it('validates additional write SIDs: read-only rejects them, workspace-write requires distinct non-empty SIDs', () => {
+    const workspace = scratch()
+    const base = {
+      writableDirs: [workspace],
+      tempDir: null,
+      writeSid: 'S-1-4-9000-2',
+      mode: 'workspace-write' as const,
+    }
+    expect(() => new AclSandbox({ writableDirs: [workspace], tempDir: null, mode: 'read-only', additionalWriteSids: ['S-1-4-9000-9-2'] }))
+      .toThrow(/read-only does not accept additional write SIDs/u)
+    expect(() => new AclSandbox({ ...base, additionalWriteSids: ['S-1-4-9000-2'] }))
+      .toThrow(/must differ from the workspace and temp write SIDs/u)
+    expect(() => new AclSandbox({ ...base, additionalWriteSids: ['S-1-4-9000-2-1'], tempDir: scratch(), tempWriteSid: 'S-1-4-9000-2-1' }))
+      .toThrow(/must differ from the workspace and temp write SIDs/u)
+    expect(() => new AclSandbox({ ...base, additionalWriteSids: ['S-1-4-9000-9-2', 'S-1-4-9000-9-2'] }))
+      .toThrow(/must be distinct/u)
+    expect(() => new AclSandbox({ ...base, additionalWriteSids: [''] }))
+      .toThrow(/must be non-empty/u)
+  })
+
+  it('adds the additional write SIDs to the restricted token list', async () => {
+    const workspace = scratch()
+    const sandbox = new AclSandbox({
+      writableDirs: [workspace],
+      tempDir: null,
+      writeSid: 'S-1-4-9000-4',
+      additionalWriteSids: ['S-1-4-9000-4-2'],
+      mode: 'workspace-write',
+    })
+    await sandbox.init()
+    const { createRestrictedToken } = state.stubs as HappyStubs
+    const call = createRestrictedToken.mock.calls[0]
+    expect(call).toBeDefined()
+    // restricting list = logon SID + Everyone + workspace SID + ephemeral extra SID
+    expect(call?.[6]).toBe(4)
+    sandbox.dispose()
+  })
 })
 
 describe('AclSandbox init', () => {

@@ -61,6 +61,16 @@ interface SandboxExecutionPolicy {
    * for agentless calls, which fall back to per-call backend state.
    */
   sessionId?: SessionId
+  /**
+   * Additional absolute directories a `workspace-write` execution may write
+   * under. The Windows ACL runner consumes this: each directory receives a
+   * per-invocation random capability SID added to that child's restricted
+   * token, the Low integrity label, and the Everyone delete-child deny, and
+   * the directory is restored to its prior DACL and label on exit; `read-only`
+   * consumes none. Other backends currently ignore the field (fail-closed:
+   * they grant nothing beyond their normal writable roots).
+   */
+  additionalWritableRoots?: readonly string[]
 }
 ```
 
@@ -73,10 +83,20 @@ interface SandboxPolicyRequest {
   session?: Session
   /** Explicit approved mode override, which outranks session policy. */
   mode?: SandboxMode
+  /**
+   * Trusted extra directories the caller wants `workspace-write` to include.
+   * Every entry is validated as a non-empty absolute path and deduplicated;
+   * the list is passed through only under `workspace-write` (read-only and
+   * danger-full-access grant nothing). A linked Git worktree at the workspace
+   * root also contributes its gitdir and commondir under workspace-write.
+   * Only the Windows ACL runner consumes the resolved field today; other
+   * backends ignore it and grant nothing extra.
+   */
+  additionalWritableRoots?: readonly string[]
 }
 ```
 
-只有受约束的执行会到达 `ctx.sandbox`；传给提供方的策略在保留同一 root 的同时收窄模式。这使并发会话、消费方与一次性提权重试可以向同一提供方请求不同边界，而无需改变提供方状态。
+只有受约束的执行会到达 `ctx.sandbox`；传给提供方的策略在保留同一 root 的同时收窄模式。这使并发会话、消费方与一次性提权重试可以向同一提供方请求不同边界，而无需改变提供方状态。`SandboxPolicyRequest.additionalWritableRoots` 由解析器校验并去重，且仅在 `workspace-write` 下透传；会话根目录处的链接 Git worktree 会额外贡献其 gitdir 与 commondir，目前只有 Windows ACL runner 消费该字段（其他后端 fail-closed 忽略）。
 
 ```ts type-equiv
 /**

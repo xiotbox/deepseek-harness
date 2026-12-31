@@ -10602,6 +10602,9 @@ importers:
       '@deepseek-ai/dsh-sandbox':
         specifier: workspace:*
         version: link:../sandbox
+      '@deepseek-ai/dsh-sandbox-local':
+        specifier: workspace:*
+        version: link:../sandbox-local
       '@deepseek-ai/dsh-session':
         specifier: workspace:*
         version: link:../../core/session

@@ -44,6 +44,9 @@ export const TokenDefaultDacl = 6
 export const DACL_SECURITY_INFORMATION = 0x00000004
 /** SECURITY_INFORMATION flag selecting the mandatory integrity label. */
 export const LABEL_SECURITY_INFORMATION = 0x00000010
+export const SE_DACL_PROTECTED = 0x00001000
+export const PROTECTED_DACL_SECURITY_INFORMATION = 0x80000000
+export const UNPROTECTED_DACL_SECURITY_INFORMATION = 0x20000000
 /** ACE type carrying a mandatory integrity label. */
 export const SYSTEM_MANDATORY_LABEL_ACE_TYPE = 0x11
 /**

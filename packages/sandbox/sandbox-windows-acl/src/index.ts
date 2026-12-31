@@ -85,6 +85,14 @@ export interface AclSandboxOptions {
    */
   tempWriteSid?: string
   /**
+   * Ephemeral per-invocation capability SIDs (workspace-write only). Each SID
+   * is parsed and appended to the restricted token's restricting-SID list; its
+   * ACL grants therefore reach only this sandbox instance and leave inert
+   * residue after the process dies. Every entry must be distinct from
+   * `writeSid` and `tempWriteSid`; read-only accepts none.
+   */
+  additionalWriteSids?: readonly string[]
+  /**
    * The file-effect mode this instance confines under — selects the
    * restricted token's restricting-SID list (I for read-only, J for
    * workspace-write) and MUST match the grant shape: read-only pairs with
@@ -167,6 +175,8 @@ export class AclSandbox {
   readonly writeSid: string | undefined
   /** The private temp directory's write SID (workspace-write with temp only). */
   readonly tempWriteSid: string | undefined
+  /** Ephemeral extra-root capability SIDs carried only by this instance's token. */
+  readonly additionalWriteSids: readonly string[]
   /** The file-effect mode — the restricted token's restricting-SID list selection. */
   readonly mode: 'read-only' | 'workspace-write'
   private readonly tempDirOption: string | null | undefined
@@ -176,6 +186,7 @@ export class AclSandbox {
   private token: NativePtr | undefined
   private writeSidPtr: NativePtr | undefined
   private tempWriteSidPtr: NativePtr | undefined
+  private additionalWriteSidPtrs: NativePtr[] = []
   /** The well-known/logon SID allocations init() makes; freed by dispose() alongside the write SIDs. */
   private sidAllocations: NativePtr[] = []
   private grantedPaths: Array<{ path: string; sidPtr: NativePtr }> = []
@@ -193,6 +204,19 @@ export class AclSandbox {
     this.tempDirOption = options.tempDir
     this.writeSid = options.writeSid
     this.tempWriteSid = options.tempWriteSid
+    this.additionalWriteSids = options.additionalWriteSids ?? []
+    if (this.mode === 'read-only' && this.additionalWriteSids.length > 0) {
+      throw new Error('AclSandbox read-only does not accept additional write SIDs')
+    }
+    if (this.additionalWriteSids.some(sid => sid.length === 0)) {
+      throw new Error('AclSandbox additional write SIDs must be non-empty')
+    }
+    if (new Set(this.additionalWriteSids).size !== this.additionalWriteSids.length) {
+      throw new Error('AclSandbox additional write SIDs must be distinct')
+    }
+    if (this.additionalWriteSids.includes(this.writeSid ?? '') || this.additionalWriteSids.includes(this.tempWriteSid ?? '')) {
+      throw new Error('AclSandbox additional write SIDs must differ from the workspace and temp write SIDs')
+    }
     if (this.mode === 'workspace-write' && this.writeSid === undefined) {
       throw new Error('AclSandbox workspace-write requires a write SID — derive it from the workspace via workspaceWriteSid()')
     }
@@ -240,6 +264,7 @@ export class AclSandbox {
       }
       this.writeSidPtr = this.writeSid === undefined ? undefined : parseSid(this.writeSid)
       this.tempWriteSidPtr = this.tempWriteSid === undefined ? undefined : parseSid(this.tempWriteSid)
+      this.additionalWriteSidPtrs = this.additionalWriteSids.map(sid => parseSid(sid))
 
       const tempDir = this.mode === 'read-only' || this.tempDirOption === null ? null : this.tempDirOption
       /* v8 ignore next -- constructor validation requires workspace-write to supply
@@ -281,7 +306,8 @@ export class AclSandbox {
       }
       const logonSid = findLogonSid(api, currentToken)
       this.sidAllocations.push(logonSid)
-      const writeSids = [this.writeSidPtr, this.tempWriteSidPtr].filter((sid): sid is NativePtr => sid !== undefined)
+      const writeSids = [this.writeSidPtr, this.tempWriteSidPtr, ...this.additionalWriteSidPtrs]
+        .filter((sid): sid is NativePtr => sid !== undefined)
       restrictedToken = createRestrictedToken(
         api, currentToken, logonSid, writeSids,
         { world: worldSid },
@@ -326,6 +352,9 @@ export class AclSandbox {
       }
       for (const [label, sidPtr] of [['workspace write SID', this.writeSidPtr], ['temp write SID', this.tempWriteSidPtr]] as const) {
         freeSidBestEffort(api, sidPtr, label, cleanupFailures)
+      }
+      for (const sidPtr of this.additionalWriteSidPtrs.splice(0)) {
+        freeSidBestEffort(api, sidPtr, 'additional write SID', cleanupFailures)
       }
       for (const sidPtr of this.sidAllocations.splice(0)) {
         freeSidBestEffort(api, sidPtr, 'init SID allocation', cleanupFailures)
@@ -421,6 +450,9 @@ export class AclSandbox {
     }
     for (const [label, sidPtr] of [['workspace write SID', this.writeSidPtr], ['temp write SID', this.tempWriteSidPtr]] as const) {
       freeSidBestEffort(api, sidPtr, label, failures)
+    }
+    for (const sidPtr of this.additionalWriteSidPtrs.splice(0)) {
+      freeSidBestEffort(api, sidPtr, 'additional write SID', failures)
     }
     const token = this.token
     /* v8 ignore next -- init assigns this.api only after this.token, so an initialized instance always

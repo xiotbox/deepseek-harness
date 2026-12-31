@@ -114,7 +114,15 @@ export function classifyRunnerFailure(
  */
 export function matchesSignature(exitCode: number | null, stderr: string, signatures: readonly string[]): boolean {
   if (exitCode === null || exitCode === 0) return false
-  const lowered = stderr.toLowerCase()
-  return signatures.some(signature => lowered.includes(signature.toLowerCase()))
+  const loweredSignatures = signatures.map(signature => signature.toLowerCase())
+  return stderr.split(/\r?\n/).some((line) => {
+    const lowered = line.toLowerCase()
+    // A `warning:` line is advisory. Git's benign
+    // `warning: unable to access '.../.config/git/ignore': Permission denied`
+    // must not classify an unrelated non-zero exit as a sandbox denial, while
+    // a fatal/error line (e.g. MSYS `fatal: ... Permission denied`) still matches.
+    if (lowered.trimStart().startsWith('warning:')) return false
+    return loweredSignatures.some(signature => lowered.includes(signature))
+  })
 }
 /* jscpd:ignore-end */

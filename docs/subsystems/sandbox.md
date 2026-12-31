@@ -61,6 +61,16 @@ interface SandboxExecutionPolicy {
    * for agentless calls, which fall back to per-call backend state.
    */
   sessionId?: SessionId
+  /**
+   * Additional absolute directories a `workspace-write` execution may write
+   * under. The Windows ACL runner consumes this: each directory receives a
+   * per-invocation random capability SID added to that child's restricted
+   * token, the Low integrity label, and the Everyone delete-child deny, and
+   * the directory is restored to its prior DACL and label on exit; `read-only`
+   * consumes none. Other backends currently ignore the field (fail-closed:
+   * they grant nothing beyond their normal writable roots).
+   */
+  additionalWritableRoots?: readonly string[]
 }
 ```
 
@@ -73,10 +83,20 @@ interface SandboxPolicyRequest {
   session?: Session
   /** Explicit approved mode override, which outranks session policy. */
   mode?: SandboxMode
+  /**
+   * Trusted extra directories the caller wants `workspace-write` to include.
+   * Every entry is validated as a non-empty absolute path and deduplicated;
+   * the list is passed through only under `workspace-write` (read-only and
+   * danger-full-access grant nothing). A linked Git worktree at the workspace
+   * root also contributes its gitdir and commondir under workspace-write.
+   * Only the Windows ACL runner consumes the resolved field today; other
+   * backends ignore it and grant nothing extra.
+   */
+  additionalWritableRoots?: readonly string[]
 }
 ```
 
-Only a confined execution reaches `ctx.sandbox`; its provider policy narrows the mode while retaining the same root. This permits concurrent sessions, consumers, and one-shot escalated retries to ask the same provider for different boundaries without mutating provider state.
+Only a confined execution reaches `ctx.sandbox`; its provider policy narrows the mode while retaining the same root. This permits concurrent sessions, consumers, and one-shot escalated retries to ask the same provider for different boundaries without mutating provider state. `SandboxPolicyRequest.additionalWritableRoots` is validated and deduplicated by the resolver and passed through only under `workspace-write`; a linked Git worktree at the session root also adds its gitdir and commondir, and only the Windows ACL runner consumes the field (other backends ignore it fail-closed).
 
 ```ts type-equiv
 /**

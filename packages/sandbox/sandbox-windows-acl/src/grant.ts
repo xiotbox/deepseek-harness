@@ -12,7 +12,7 @@
  * @module @deepseek-ai/dsh-sandbox-windows-acl/grant
  */
 
-import { grantWrite, revokeWrite } from './acl.ts'
+import { grantWrite, grantWriteReversible, reversibleGrantSnapshotPath, revokeWrite, revokeWriteReversible } from './acl.ts'
 import { allocPtrSlot, decodePtr, isNullPtr, throwLastError, win32Sync } from './ffi.ts'
 import type { NativePtr, Win32Bindings } from './ffi.ts'
 import { makeWellKnownSid } from './token.ts'
@@ -38,6 +38,7 @@ export class AclWriteGrant {
   private readonly worldSidPtr: NativePtr
   private readonly revocablePaths: string[] = []
   private readonly standingPaths: string[] = []
+  private readonly reversiblePaths: Array<{ path: string; snapshotPath: string }> = []
 
   private constructor(
     api: Win32Bindings,
@@ -107,9 +108,26 @@ export class AclWriteGrant {
     grantWrite(this.api, path, this.sidPtr, this.lowLabelSidPtr, this.worldSidPtr)
   }
 
+  /**
+   * Grant one EXTERNAL extra directory reversibly: the first capability grant
+   * on the path snapshots its pre-grant DACL and integrity-label ACL (stored
+   * under the ACL lock root and shared with concurrent invocations), and the
+   * last revoke restores that snapshot exactly — including any original
+   * Everyone delete-child ACE and the original mandatory label. The path is
+   * recorded BEFORE the grant so a post-apply throw still revokes it.
+   * @param path - the external directory whose DACL and label gain the grant.
+   */
+  addReversible(path: string): void {
+    // Capture the snapshot path NOW: the runner rewrites TMP/TEMP afterwards,
+    // so GetTempPathW would name a different directory at revoke time.
+    const snapshotPath = reversibleGrantSnapshotPath(this.api, path)
+    this.reversiblePaths.push({ path, snapshotPath })
+    grantWriteReversible(this.api, path, this.sidPtr, this.lowLabelSidPtr, this.worldSidPtr, snapshotPath)
+  }
+
   /** Every directory currently carrying the grant, in grant order. */
   get paths(): readonly string[] {
-    return [...this.standingPaths, ...this.revocablePaths]
+    return [...this.standingPaths, ...this.revocablePaths, ...this.reversiblePaths.map(entry => entry.path)]
   }
 
   /** Revoke every revocable grant (standing security descriptor edits stay) and free the SIDs; reports every cleanup failure. */
@@ -118,6 +136,13 @@ export class AclWriteGrant {
     for (const path of this.revocablePaths) {
       try {
         revokeWrite(this.api, path, this.sidPtr)
+      } catch (error) {
+        failures.push(error)
+      }
+    }
+    for (const entry of this.reversiblePaths) {
+      try {
+        revokeWriteReversible(this.api, entry.path, this.sidPtr, entry.snapshotPath)
       } catch (error) {
         failures.push(error)
       }

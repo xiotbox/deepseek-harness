@@ -141,4 +141,14 @@ describe('shared diagnostic status and matching rules', () => {
   ] as const)('matches selected denial signatures only on failed exits (%s,%s)', (code, stderr, expected) => {
     expect(matchesSignature(code, stderr, ['permission denied'])).toBe(expected)
   })
+
+  it.each([
+    ["warning: unable to access 'C:/Users/x/.config/git/ignore': Permission denied", false],
+    ["fatal: unable to create 'C:/repo/.git/index.lock': Permission denied", true],
+    ['error: unable to write file: Permission denied', true],
+    ["warning: unable to access 'x': Permission denied\nfatal: could not write: Permission denied", true],
+    ['warning: permission denied is not a failure\nall good', false],
+  ] as const)('ignores advisory warning: lines but keeps real denial lines (%s)', (stderr, expected) => {
+    expect(matchesSignature(1, stderr, ['permission denied'])).toBe(expected)
+  })
 })

@@ -144,9 +144,9 @@ function pwshDescription(windowsSandbox: boolean): string {
     + 'In both confined modes, programs cannot open named pipes, so a command that captures another '
     + 'program\'s output through piped stdio (Node.js `child_process.spawn`/`exec` with the default '
     + '`stdio: \'pipe\'`) fails with EPERM, while `stdio: \'inherit\'` and `stdio: \'ignore\'` spawns '
-    + 'work and PowerShell\'s own pipelines are unaffected. That EPERM is the documented boundary: '
-    + 'do not retry the command another way — escalate the exact command once or restructure it to '
-    + 'avoid capturing output.'
+    + 'work and PowerShell\'s own pipelines are unaffected. Do not escalate for this and do not retry '
+    + 'the same piped command: run Node.js test runners with `--test-isolation=none` or '
+    + '`--pool=threads`, or spawn the child with `stdio: \'inherit\'`, so no pipe is captured.'
 }
 
 /**

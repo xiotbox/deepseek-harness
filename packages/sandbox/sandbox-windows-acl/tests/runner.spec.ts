@@ -5,8 +5,9 @@
  * production confined execution walks.
  */
 
-import { spawnSync } from 'node:child_process'
-import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { spawn, spawnSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
+import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -25,11 +26,41 @@ function pwshAvailable(): boolean {
   return spawnSync(resolvePwshPath(), ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', '$true'], { encoding: 'utf8' }).status === 0
 }
 
-function runRunner(args: string[], timeoutMs = 30_000) {
+function runRunner(args: string[], timeoutMs = 30_000, env?: NodeJS.ProcessEnv) {
   return spawnSync(process.execPath, ['--import', 'tsx/esm', runnerEntry, ...args], {
     timeout: timeoutMs,
     encoding: 'utf8',
+    ...env === undefined ? {} : { env },
   })
+}
+
+function icaclsText(path: string): string {
+  const result = spawnSync('icacls', [path], { encoding: 'utf8', timeout: 30_000 })
+  expect(result.status, result.stderr).toBe(0)
+  return result.stdout.replace(/\r\n/g, '\n').trim()
+}
+
+function pwshOutput(script: string): string {
+  const result = spawnSync('pwsh', ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', script], {
+    encoding: 'utf8', timeout: 30_000,
+  })
+  expect(result.status, result.stderr).toBe(0)
+  return result.stdout.replace(/\r\n/g, '\n').trim()
+}
+
+/** The per-path reversible snapshot file, using the same hash the ACL lock uses. */
+function snapshotFileFor(path: string): string {
+  const hash = createHash('sha256').update(realpathSync.native(path).toLowerCase()).digest('hex').slice(0, 16)
+  return join(tmpdir(), 'dsh-acl-locks', `${hash}.state.json`)
+}
+
+async function waitForFile(path: string, timeoutMs = 30_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    if (existsSync(path)) return
+    await new Promise(resolve => setTimeout(resolve, 50))
+  }
+  throw new Error(`timed out waiting for ${path}`)
 }
 
 describe.skipIf(!isWin32 || !pwshAvailable())('windows-acl runner', () => {
@@ -661,4 +692,426 @@ TryOpen 'DIRECTORY' '${child}'
       expect(result.stderr).toContain('windows-acl-run: ')
     }
   }, 15_000)
+
+  it('--extra-writable-root grants R/W for one invocation, denies outside write/delete and traversal, then revokes on exit', () => {
+    const extra = join(scratchRoot, 'extra-root')
+    const extraNested = join(extra, 'nested')
+    const outside = join(scratchRoot, 'extra-outside')
+    mkdirSync(extra)
+    mkdirSync(extraNested)
+    mkdirSync(outside)
+    writeFileSync(join(extra, 'delete-me.txt'), 'remove me')
+    writeFileSync(join(outside, 'victim.txt'), 'keep')
+    const traversal = `${extraNested}\\..\\..\\extra-outside\\traversal.txt`
+    const probe = [
+      "const fs=require('node:fs');",
+      "const ok=(name,fn)=>{try{fn();console.log(name+': OK')}catch(e){console.log(name+': DENIED '+e.code)}};",
+      "ok('EXTRA-WRITE',()=>fs.writeFileSync(process.argv[1],'ok'));",
+      "ok('EXTRA-MKDIR',()=>fs.mkdirSync(process.argv[2]));",
+      "ok('EXTRA-DELETE',()=>fs.unlinkSync(process.argv[3]));",
+      "ok('OUTSIDE-WRITE',()=>fs.writeFileSync(process.argv[4],'x'));",
+      "ok('OUTSIDE-DELETE',()=>fs.unlinkSync(process.argv[5]));",
+      "ok('TRAVERSAL-WRITE',()=>fs.writeFileSync(process.argv[6],'x'));",
+    ].join('')
+    const result = runRunner([
+      '--workspace', writableDir, '--temp', isolatedTemp, '--mode', 'workspace-write',
+      '--extra-writable-root', extra,
+      '--', process.execPath, '-e', probe,
+      join(extra, 'written.txt'), join(extraNested, 'created'), join(extra, 'delete-me.txt'),
+      join(outside, 'new-outside.txt'), join(outside, 'victim.txt'), traversal,
+    ])
+    expect(result.status, `stderr: ${result.stderr}`).toBe(0)
+    expect(result.stdout).toContain('EXTRA-WRITE: OK')
+    expect(result.stdout).toContain('EXTRA-MKDIR: OK')
+    expect(result.stdout).toContain('EXTRA-DELETE: OK')
+    expect(result.stdout).toContain('OUTSIDE-WRITE: DENIED')
+    expect(result.stdout).toContain('OUTSIDE-DELETE: DENIED')
+    expect(result.stdout).toContain('TRAVERSAL-WRITE: DENIED')
+    expect(existsSync(join(extra, 'written.txt'))).toBe(true)
+    expect(existsSync(join(extraNested, 'created'))).toBe(true)
+    expect(existsSync(join(extra, 'delete-me.txt'))).toBe(false)
+    expect(existsSync(join(outside, 'new-outside.txt'))).toBe(false)
+    expect(existsSync(join(outside, 'victim.txt'))).toBe(true)
+    expect(existsSync(join(outside, 'traversal.txt'))).toBe(false)
+
+    // The extra grant is revoked when the first invocation exits: the same
+    // workspace token cannot write the former extra root any more.
+    const after = runRunner([
+      '--workspace', writableDir, '--temp', isolatedTemp, '--mode', 'workspace-write',
+      '--', process.execPath, '-e',
+      "const fs=require('node:fs');try{fs.writeFileSync(process.argv[1],'x');console.log('AFTER-EXIT-WRITE: OK (LEAK)')}catch{console.log('AFTER-EXIT-WRITE: DENIED')}",
+      join(extra, 'after-exit.txt'),
+    ])
+    expect(after.status, `stderr: ${after.stderr}`).toBe(0)
+    expect(after.stdout).toContain('AFTER-EXIT-WRITE: DENIED')
+    expect(existsSync(join(extra, 'after-exit.txt'))).toBe(false)
+  }, 60_000)
+
+  it('NTFS junctions inside the workspace or extra root do not escape to an outside directory', () => {
+    const junctionWorkspace = join(scratchRoot, 'junction-workspace')
+    const junctionExtra = join(scratchRoot, 'junction-extra')
+    const junctionOutside = join(scratchRoot, 'junction-outside')
+    mkdirSync(junctionWorkspace)
+    mkdirSync(junctionExtra)
+    mkdirSync(junctionOutside)
+    writeFileSync(join(junctionOutside, 'target.txt'), 'keep')
+    const workspaceLink = join(junctionWorkspace, 'escape')
+    const extraLink = join(junctionExtra, 'escape')
+    symlinkSync(junctionOutside, workspaceLink, 'junction')
+    symlinkSync(junctionOutside, extraLink, 'junction')
+    try {
+      const probe = [
+        "const fs=require('node:fs');",
+        "const ok=(name,fn)=>{try{fn();console.log(name+': OK')}catch(e){console.log(name+': DENIED '+e.code)}};",
+        "ok('WORKSPACE-JUNCTION-WRITE',()=>fs.writeFileSync(process.argv[1],'x'));",
+        "ok('EXTRA-JUNCTION-WRITE',()=>fs.writeFileSync(process.argv[2],'x'));",
+        "ok('JUNCTION-DELETE',()=>fs.unlinkSync(process.argv[3]));",
+      ].join('')
+      const result = runRunner([
+        '--workspace', junctionWorkspace, '--temp', isolatedTemp, '--mode', 'workspace-write',
+        '--extra-writable-root', junctionExtra,
+        '--', process.execPath, '-e', probe,
+        join(workspaceLink, 'via-workspace.txt'), join(extraLink, 'via-extra.txt'), join(extraLink, 'target.txt'),
+      ])
+      expect(result.status, `stderr: ${result.stderr}`).toBe(0)
+      expect(result.stdout).toContain('WORKSPACE-JUNCTION-WRITE: DENIED')
+      expect(result.stdout).toContain('EXTRA-JUNCTION-WRITE: DENIED')
+      expect(result.stdout).toContain('JUNCTION-DELETE: DENIED')
+      expect(existsSync(join(junctionOutside, 'via-workspace.txt'))).toBe(false)
+      expect(existsSync(join(junctionOutside, 'via-extra.txt'))).toBe(false)
+      expect(existsSync(join(junctionOutside, 'target.txt'))).toBe(true)
+    } finally {
+      unlinkSync(workspaceLink)
+      unlinkSync(extraLink)
+    }
+  }, 60_000)
+
+  it('workspace-write defaults unset toolchain caches into the private temp, keeps explicit values, and exposes the Python shim', () => {
+    const cacheEnv = [
+      ['npm_config_cache', 'npm'],
+      ['PIP_CACHE_DIR', 'pip'],
+      ['UV_CACHE_DIR', 'uv'],
+      ['PYTEST_DEBUG_TEMPROOT', 'pytest'],
+      ['XDG_CACHE_HOME', 'xdg'],
+    ] as const
+    const names = cacheEnv.map(([name]) => name)
+    const env: NodeJS.ProcessEnv = Object.fromEntries(Object.entries(process.env).filter(
+      ([key]) => !names.some(name => name.toLowerCase() === key.toLowerCase()),
+    ))
+    const inheritedPythonPath = join(scratchRoot, 'existing-python-path')
+    env.PYTHONPATH = inheritedPythonPath
+    const probe = [
+      "const fs=require('node:fs');",
+      "for (const name of [...process.argv.slice(1), 'TEMP', 'DSH_WINDOWS_ACL_SANDBOX', 'PYTHONPATH']) console.log(name + '=' + (process.env[name] === undefined ? '<unset>' : process.env[name]));",
+      "for (const name of process.argv.slice(1)) console.log('DIR:' + name + '=' + (process.env[name] !== undefined && fs.existsSync(process.env[name]) ? 'yes' : 'no'));",
+    ].join('')
+    const valuesOf = (stdout: string) => new Map(stdout.split(/\r?\n/).filter(line => line.includes('=')).map((line) => {
+      const split = line.indexOf('=')
+      return [line.slice(0, split), line.slice(split + 1)] as const
+    }))
+    const result = runRunner([
+      '--workspace', writableDir, '--temp', isolatedTemp, '--mode', 'workspace-write',
+      '--', process.execPath, '-e', probe, ...names,
+    ], 30_000, env)
+    expect(result.status, `stderr: ${result.stderr}`).toBe(0)
+    const values = valuesOf(result.stdout)
+    const temp = values.get('TEMP')
+    expect(temp).toBeDefined()
+    for (const [name, leaf] of cacheEnv) {
+      expect(values.get(name)).toBe(`${temp}\\cache\\${leaf}`)
+      expect(values.get(`DIR:${name}`)).toBe('yes')
+    }
+    expect(values.get('DSH_WINDOWS_ACL_SANDBOX')).toBe('1')
+    const shimDir = fileURLToPath(new URL('../src/python', import.meta.url))
+    expect(values.get('PYTHONPATH')).toBe(`${shimDir};${inheritedPythonPath}`)
+
+    const customCache = join(scratchRoot, 'custom-npm-cache')
+    mkdirSync(customCache)
+    const explicit = runRunner([
+      '--workspace', writableDir, '--temp', isolatedTemp, '--mode', 'workspace-write',
+      '--', process.execPath, '-e', 'console.log(process.env.npm_config_cache)',
+    ], 30_000, { ...env, npm_config_cache: customCache })
+    expect(explicit.status, `stderr: ${explicit.stderr}`).toBe(0)
+    expect(explicit.stdout.trim().split(/\r?\n/).at(-1)).toBe(customCache)
+
+    const readOnlyEnv: NodeJS.ProcessEnv = { ...env }
+    delete readOnlyEnv.PYTHONPATH
+    delete readOnlyEnv.DSH_WINDOWS_ACL_SANDBOX
+    const readOnly = runRunner([
+      '--workspace', writableDir, '--temp', isolatedTemp, '--mode', 'read-only',
+      '--', process.execPath, '-e', probe, ...names,
+    ], 30_000, readOnlyEnv)
+    expect(readOnly.status, `stderr: ${readOnly.stderr}`).toBe(0)
+    const readOnlyValues = valuesOf(readOnly.stdout)
+    expect(readOnlyValues.get('DSH_WINDOWS_ACL_SANDBOX')).toBe('<unset>')
+    expect(readOnlyValues.get('PYTHONPATH')).toBe('<unset>')
+    for (const [name] of cacheEnv) expect(readOnlyValues.get(name)).toBe('<unset>')
+  }, 90_000)
+
+  it('runner-side failure: --extra-writable-root is rejected under read-only', () => {
+    const extra = join(scratchRoot, 'readonly-extra')
+    mkdirSync(extra)
+    const result = runRunner([
+      '--workspace', writableDir, '--temp', isolatedTemp, '--mode', 'read-only',
+      '--extra-writable-root', extra,
+      '--', process.execPath, '-e', 'process.exit(7)',
+    ])
+    expect(result.status).toBe(127)
+    expect(result.stderr).toContain('windows-acl-run: read-only does not accept --extra-writable-root')
+  }, 15_000)
+
+  it('runner-side failure: an extra writable root containing the workspace or private temp is rejected', () => {
+    // scratchRoot is an ancestor of writableDir (the workspace).
+    const workspaceAncestor = runRunner([
+      '--workspace', writableDir, '--temp', isolatedTemp, '--mode', 'workspace-write',
+      '--extra-writable-root', scratchRoot,
+      '--', process.execPath, '-e', 'process.exit(7)',
+    ])
+    expect(workspaceAncestor.status).toBe(127)
+    expect(workspaceAncestor.stderr).toContain('must not contain the workspace or private temp directory')
+
+    const tempAncestor = join(scratchRoot, 'temp-ancestor')
+    const nestedTemp = join(tempAncestor, 'temp')
+    mkdirSync(nestedTemp, { recursive: true })
+    const tempAncestorResult = runRunner([
+      '--workspace', writableDir, '--temp', nestedTemp, '--mode', 'workspace-write',
+      '--extra-writable-root', tempAncestor,
+      '--', process.execPath, '-e', 'process.exit(7)',
+    ])
+    expect(tempAncestorResult.status).toBe(127)
+    expect(tempAncestorResult.stderr).toContain('must not contain the workspace or private temp directory')
+  }, 15_000)
+
+  it('canonicalizes a junction passed as --extra-writable-root and restores its target ACL', () => {
+    const target = join(scratchRoot, 'junction-extra-target')
+    const alias = join(scratchRoot, 'junction-extra-alias')
+    mkdirSync(target)
+    writeFileSync(join(target, 'victim.txt'), 'keep')
+    symlinkSync(target, alias, 'junction')
+    try {
+      const before = icaclsText(target)
+      const result = runRunner([
+        '--workspace', writableDir, '--temp', isolatedTemp, '--mode', 'workspace-write',
+        '--extra-writable-root', alias,
+        '--', process.execPath, '-e',
+        "const fs=require('node:fs');try{fs.writeFileSync(process.argv[1],'x');fs.unlinkSync(process.argv[2]);console.log('JUNCTION-EXTRA: OK')}catch(e){console.log('JUNCTION-EXTRA: DENIED',e.code)}",
+        join(target, 'written.txt'), join(target, 'victim.txt'),
+      ])
+      expect(result.status, `stderr: ${result.stderr}`).toBe(0)
+      expect(result.stdout).toContain('JUNCTION-EXTRA: OK')
+      expect(existsSync(join(target, 'written.txt'))).toBe(true)
+      expect(existsSync(join(target, 'victim.txt'))).toBe(false)
+      expect(icaclsText(target)).toBe(before)
+    } finally {
+      unlinkSync(alias)
+    }
+  }, 60_000)
+
+  it('B3: restores an external extra root DACL and its original custom integrity label exactly after exit', () => {
+    const external = join(scratchRoot, 'reversible-external')
+    mkdirSync(external)
+    const setLabel = spawnSync('icacls', [external, '/setintegritylevel', '(OI)(CI)M'], { encoding: 'utf8' })
+    expect(setLabel.status, setLabel.stderr).toBe(0)
+    writeFileSync(join(external, 'victim.txt'), 'keep')
+    const before = icaclsText(external)
+    const result = runRunner([
+      '--workspace', writableDir, '--temp', isolatedTemp, '--mode', 'workspace-write',
+      '--extra-writable-root', external,
+      '--', process.execPath, '-e',
+      "const fs=require('node:fs');fs.writeFileSync(process.argv[1],'ok');fs.unlinkSync(process.argv[2]);console.log('REVERSIBLE: OK')",
+      join(external, 'written.txt'), join(external, 'victim.txt'),
+    ])
+    expect(result.status, `stderr: ${result.stderr}`).toBe(0)
+    expect(result.stdout).toContain('REVERSIBLE: OK')
+    expect(existsSync(join(external, 'written.txt'))).toBe(true)
+    expect(existsSync(join(external, 'victim.txt'))).toBe(false)
+    expect(icaclsText(external)).toBe(before)
+  }, 60_000)
+
+  it('B3: keeps a pre-existing Everyone delete-child deny intact after exit', () => {
+    const external = join(scratchRoot, 'reversible-existing-deny')
+    mkdirSync(external)
+    const denied = spawnSync('icacls', [external, '/deny', '*S-1-1-0:(OI)(CI)(DC)'], { encoding: 'utf8' })
+    expect(denied.status, denied.stderr).toBe(0)
+    writeFileSync(join(external, 'victim.txt'), 'keep')
+    const before = icaclsText(external)
+    const result = runRunner([
+      '--workspace', writableDir, '--temp', isolatedTemp, '--mode', 'workspace-write',
+      '--extra-writable-root', external,
+      '--', process.execPath, '-e',
+      "const fs=require('node:fs');fs.writeFileSync(process.argv[1],'ok');console.log('PREEXISTING-DENY: OK')",
+      join(external, 'written.txt'),
+    ])
+    expect(result.status, `stderr: ${result.stderr}`).toBe(0)
+    expect(result.stdout).toContain('PREEXISTING-DENY: OK')
+    expect(icaclsText(external)).toBe(before)
+  }, 60_000)
+
+  it('B1: a sibling workspace-write session on the same workspace cannot use the live ephemeral extra-root grant', async () => {
+    const sharedWorkspace = join(scratchRoot, 'b1-shared-workspace')
+    const extraRoot = join(scratchRoot, 'b1-extra-root')
+    mkdirSync(sharedWorkspace)
+    mkdirSync(extraRoot)
+    writeFileSync(join(extraRoot, 'sibling-victim.txt'), 'keep')
+    const ready = join(sharedWorkspace, 'a-ready.txt')
+    const go = join(sharedWorkspace, 'a-go.txt')
+    const aScript = [
+      "const fs=require('node:fs');",
+      "fs.writeFileSync(process.argv[1],'ready');",
+      'const end=Date.now()+30000; const sab=new Int32Array(new SharedArrayBuffer(4));',
+      'while(!fs.existsSync(process.argv[2]) && Date.now()<end) Atomics.wait(sab,0,0,50);',
+      "try{fs.writeFileSync(process.argv[3],'a');console.log('A-EXTRA-WRITE: OK')}catch(e){console.log('A-EXTRA-WRITE: DENIED '+e.code)}",
+      "try{fs.unlinkSync(process.argv[4]);console.log('A-EXTRA-DELETE: OK')}catch(e){console.log('A-EXTRA-DELETE: DENIED '+e.code)}",
+    ].join('')
+    const child = spawn(process.execPath, [
+      '--import', 'tsx/esm', runnerEntry,
+      '--workspace', sharedWorkspace, '--temp', isolatedTemp, '--mode', 'workspace-write',
+      '--extra-writable-root', extraRoot, '--',
+      process.execPath, '-e', aScript, ready, go, join(extraRoot, 'a-wrote.txt'), join(extraRoot, 'sibling-victim.txt'),
+    ], { stdio: ['ignore', 'pipe', 'pipe'] })
+    let aOut = ''
+    let aErr = ''
+    child.stdout.setEncoding('utf8')
+    child.stderr.setEncoding('utf8')
+    child.stdout.on('data', (chunk: string) => { aOut += chunk })
+    child.stderr.on('data', (chunk: string) => { aErr += chunk })
+    const exited = new Promise<number | null>((resolve) => {
+      child.on('exit', (code) => { resolve(code) })
+    })
+    try {
+      await waitForFile(ready)
+      const sibling = runRunner([
+        '--workspace', sharedWorkspace, '--temp', isolatedTemp, '--mode', 'workspace-write',
+        '--', process.execPath, '-e',
+        "const fs=require('node:fs');for(const [n,p] of [['WRITE',process.argv[1]],['DELETE',process.argv[2]]]){try{if(n==='WRITE')fs.writeFileSync(p,'b');else fs.unlinkSync(p);console.log('SIBLING-'+n+': OK')}catch(e){console.log('SIBLING-'+n+': DENIED '+e.code)}}",
+        join(extraRoot, 'b-wrote.txt'), join(extraRoot, 'sibling-victim.txt'),
+      ])
+      expect(sibling.status, sibling.stderr).toBe(0)
+      expect(sibling.stdout).toContain('SIBLING-WRITE: DENIED')
+      expect(sibling.stdout).toContain('SIBLING-DELETE: DENIED')
+      expect(existsSync(join(extraRoot, 'b-wrote.txt'))).toBe(false)
+      expect(existsSync(join(extraRoot, 'sibling-victim.txt'))).toBe(true)
+
+      writeFileSync(go, 'go')
+      const code = await exited
+      expect(code, aErr).toBe(0)
+      expect(aOut).toContain('A-EXTRA-WRITE: OK')
+      expect(aOut).toContain('A-EXTRA-DELETE: OK')
+      expect(existsSync(join(extraRoot, 'a-wrote.txt'))).toBe(true)
+      expect(existsSync(join(extraRoot, 'sibling-victim.txt'))).toBe(false)
+
+      const after = runRunner([
+        '--workspace', sharedWorkspace, '--temp', isolatedTemp, '--mode', 'workspace-write',
+        '--', process.execPath, '-e',
+        "const fs=require('node:fs');try{fs.writeFileSync(process.argv[1],'x');console.log('AFTER-EXIT: OK')}catch(e){console.log('AFTER-EXIT: DENIED '+e.code)}",
+        join(extraRoot, 'after-exit.txt'),
+      ])
+      expect(after.status, after.stderr).toBe(0)
+      expect(after.stdout).toContain('AFTER-EXIT: DENIED')
+    } finally {
+      if (child.exitCode === null) child.kill()
+      writeFileSync(go, 'go')
+      await exited.catch(() => undefined)
+    }
+  }, 120_000)
+
+  it('B1: a killed runner leaves only an inert ephemeral-SID grant; a sibling session still cannot write', async () => {
+    const crashWorkspace = join(scratchRoot, 'b1-crash-workspace')
+    const crashExtra = join(scratchRoot, 'b1-crash-extra')
+    mkdirSync(crashWorkspace)
+    mkdirSync(crashExtra)
+    writeFileSync(join(crashExtra, 'victim.txt'), 'keep')
+    const before = icaclsText(crashExtra)
+    const ready = join(crashWorkspace, 'crash-ready.txt')
+    const child = spawn(process.execPath, [
+      '--import', 'tsx/esm', runnerEntry,
+      '--workspace', crashWorkspace, '--temp', isolatedTemp, '--mode', 'workspace-write',
+      '--extra-writable-root', crashExtra, '--',
+      process.execPath, '-e', "require('node:fs').writeFileSync(process.argv[1],'ready'); setInterval(()=>{}, 1000)", ready,
+    ], { stdio: ['ignore', 'pipe', 'pipe'] })
+    const exited = new Promise<number | null>((resolve) => {
+      child.on('exit', (code) => { resolve(code) })
+    })
+    try {
+      await waitForFile(ready)
+      child.kill()
+      await exited
+      // The killed runner could not revoke: the residue (ACL/label change) remains...
+      expect(icaclsText(crashExtra)).not.toBe(before)
+      // ...but the ephemeral SID is in no future token, so a sibling on the
+      // same workspace (even the same persistent workspace write SID) is denied.
+      const sibling = runRunner([
+        '--workspace', crashWorkspace, '--temp', isolatedTemp, '--mode', 'workspace-write',
+        '--', process.execPath, '-e',
+        "const fs=require('node:fs');try{fs.writeFileSync(process.argv[1],'x');console.log('CRASH-RESIDUE-WRITE: OK')}catch(e){console.log('CRASH-RESIDUE-WRITE: DENIED '+e.code)}",
+        join(crashExtra, 'crash-residue.txt'),
+      ])
+      expect(sibling.status, sibling.stderr).toBe(0)
+      expect(sibling.stdout).toContain('CRASH-RESIDUE-WRITE: DENIED')
+      expect(existsSync(join(crashExtra, 'crash-residue.txt'))).toBe(false)
+      expect(existsSync(join(crashExtra, 'victim.txt'))).toBe(true)
+
+      // The snapshot still records the killed holder.
+      const snapshotFile = snapshotFileFor(crashExtra)
+      expect(existsSync(snapshotFile)).toBe(true)
+      // A later clean invocation on the same extra root self-heals the dead
+      // holder/orphan SID; its normal exit restores the original DACL + label
+      // and removes the snapshot.
+      const healing = runRunner([
+        '--workspace', crashWorkspace, '--temp', isolatedTemp, '--mode', 'workspace-write',
+        '--extra-writable-root', crashExtra, '--',
+        process.execPath, '-e',
+        "const fs=require('node:fs');fs.writeFileSync(process.argv[1],'healed');console.log('HEAL-RUN: OK')",
+        join(crashExtra, 'healed.txt'),
+      ])
+      expect(healing.status, healing.stderr).toBe(0)
+      expect(healing.stdout).toContain('HEAL-RUN: OK')
+      expect(icaclsText(crashExtra)).toBe(before)
+      expect(existsSync(snapshotFile)).toBe(false)
+    } finally {
+      if (child.exitCode === null) child.kill()
+      await exited.catch(() => undefined)
+    }
+  }, 120_000)
+
+  it('B1-a: a protected external DACL stays protected with identical SDDL/ACEs after exit', () => {
+    const parentDir = join(scratchRoot, 'protected-parent')
+    mkdirSync(parentDir)
+    // The parent carries an inheritable ACE the child will explicitly exclude.
+    const grantParent = spawnSync('icacls', [parentDir, '/grant', '*S-1-1-0:(OI)(CI)(M)'], { encoding: 'utf8' })
+    expect(grantParent.status, grantParent.stderr).toBe(0)
+    const protectedDir = join(parentDir, 'protected-extra')
+    mkdirSync(protectedDir)
+    const cut = spawnSync('icacls', [protectedDir, '/inheritance:r'], { encoding: 'utf8' })
+    expect(cut.status, cut.stderr).toBe(0)
+    // The directory now has no inherited owner ACE: grant the current user
+    // full control explicitly (WRITE_DAC for the DACL and WRITE_OWNER for the
+    // label SACL), plus a distinct explicit Everyone reader ACE.
+    const currentUserSid = pwshOutput('[System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value')
+    const ownerGrant = spawnSync('icacls', [protectedDir, '/grant', `*${currentUserSid}:(OI)(CI)(F)`], { encoding: 'utf8' })
+    expect(ownerGrant.status, ownerGrant.stderr).toBe(0)
+    const explicit = spawnSync('icacls', [protectedDir, '/grant', '*S-1-1-0:(OI)(CI)(R)'], { encoding: 'utf8' })
+    expect(explicit.status, explicit.stderr).toBe(0)
+
+    const quote = (value: string) => `'${value.replace(/'/g, "''")}'`
+    const sddlScript = `(Get-Acl -LiteralPath ${quote(protectedDir)}).Sddl`
+    const protectedScript = `(Get-Acl -LiteralPath ${quote(protectedDir)}).AreAccessRulesProtected`
+    const beforeIca = icaclsText(protectedDir)
+    const beforeSddl = pwshOutput(sddlScript)
+    const beforeProtected = pwshOutput(protectedScript)
+    expect(beforeProtected.toLowerCase()).toBe('true')
+
+    const result = runRunner([
+      '--workspace', writableDir, '--temp', isolatedTemp, '--mode', 'workspace-write',
+      '--extra-writable-root', protectedDir,
+      '--', process.execPath, '-e',
+      "const fs=require('node:fs');fs.writeFileSync(process.argv[1],'ok');console.log('PROTECTED: OK')",
+      join(protectedDir, 'written.txt'),
+    ])
+    expect(result.status, result.stderr).toBe(0)
+    expect(result.stdout).toContain('PROTECTED: OK')
+    expect(icaclsText(protectedDir)).toBe(beforeIca)
+    expect(pwshOutput(sddlScript)).toBe(beforeSddl)
+    expect(pwshOutput(protectedScript).toLowerCase()).toBe('true')
+  }, 60_000)
 })

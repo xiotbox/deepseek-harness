@@ -29,6 +29,7 @@
     "lib/index.js",
     "lib/runner.js",
     "lib/types-*.js",
+    "lib/python/sitecustomize.py",
     "assets",
     "lib/types/**/*.d.ts"
   ],

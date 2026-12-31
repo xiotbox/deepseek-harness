@@ -209,7 +209,12 @@ const DENIAL_SIGNATURES = {
   landlock: ['permission denied'],
   seatbelt: ['operation not permitted'],
   // pwsh/.NET: "Access to the path '...' is denied."; cmd: "Access is denied.";
-  // Node EACCES: "permission denied"; EPERM: "operation not permitted".
+  // Node: "EACCES: permission denied" / "EPERM: operation not permitted".
+  // Git/MSYS: "fatal: unable to create '...': Permission denied".
+  // matchesSignature ignores advisory `warning:` lines, so the bare phrases are
+  // safe: git's benign `warning: unable to access '.../.config/git/ignore':
+  // Permission denied` does not classify an unrelated non-zero exit as a
+  // sandbox denial, while fatal/error denial lines still match.
   'windows-acl': ['access is denied', 'access to the path', 'permission denied', 'operation not permitted'],
   runnerCommand: ['read-only file system', 'permission denied'],
 } as const satisfies Record<SelectedRunner['runner'] | 'runnerCommand', readonly string[]>
@@ -363,10 +368,16 @@ export class LocalSandboxProvider extends SandboxProvider {
    * `--temp-write-sid` and grants nothing itself. Agentless workspace-write
    * calls pass the ambient temp ROOT and no SID flags: the runner creates and
    * removes a random private child directory for that one invocation.
+   * Workspace-write also forwards each `additionalWritableRoots` entry as a
+   * repeatable `--extra-writable-root`; the runner grants those directories the
+   * workspace write SID for the invocation and revokes them on exit.
    * @param policy - the resolved per-call policy.
    * @returns the runner invocation.
    */
   private windowsAclRunnerArgv(policy: SandboxPolicy): string[] {
+    const extraWritableRootFlags = policy.mode === 'workspace-write'
+      ? (policy.additionalWritableRoots ?? []).flatMap(root => ['--extra-writable-root', root])
+      : []
     const sessionId = policy.sessionId
     if (sessionId === undefined || policy.mode === 'read-only') {
       return [
@@ -374,6 +385,7 @@ export class LocalSandboxProvider extends SandboxProvider {
         '--workspace', policy.workspaceRoot,
         '--temp', tmpdir(),
         '--mode', policy.mode,
+        ...extraWritableRootFlags,
       ]
     }
     const temp = this.materializeAclGrant(sessionId, policy.workspaceRoot)
@@ -382,6 +394,7 @@ export class LocalSandboxProvider extends SandboxProvider {
       '--workspace', policy.workspaceRoot,
       '--temp', temp.dir,
       '--mode', policy.mode,
+      ...extraWritableRootFlags,
       '--write-sid', workspaceWriteSid(policy.workspaceRoot),
       '--temp-write-sid', temp.writeSid,
     ]

@@ -53,6 +53,10 @@ kind: "package-reference"
 
 会话的模式可以在运行时通过 UI 策略控件或显式切换来更改；切换记录在会话日志中，并在该会话的下一次受限调用时生效。切换通过回放跨重启保留，每个会话保持自己的模式——两个会话绝不会看到彼此状态。切换后的会话继续以不可变的工作区 cwd 作为写入边界。
 
+### 额外可写根目录
+
+`resolve({ additionalWritableRoots })` 接受供 `workspace-write` 使用的受信任额外目录：每一项都必须是非空的绝对路径，重复项会被去除；解析结果仅在 `workspace-write` 下携带在策略上，`read-only` 与 `danger-full-access` 会丢弃它。当工作区根目录是链接的 Git worktree（其 `.git` 必须是普通的非符号链接文件并指向 `gitdir`，且 gitdir 内的 `commondir`/`gitdir` 元数据文件同样必须是普通的非符号链接文件）时，解析器还会加入该 worktree 的真实 gitdir 及其 `commondir`（二者都校验为已存在的目录，且若会包含工作区或其祖先目录则被拒绝），使 `git status`/`commit` 无需提权即可工作。目前只有 Windows ACL runner 消费该解析列表；其他后端以 fail-closed 方式忽略它。
+
 ### 失败与恢复
 
 无效的配置模式会在插件加载时被拒绝，因此拼写错误会导致显式报错，而不是静默改变策略。没有 cwd 的会话与无 agent 调用回退到配置的工作区根目录；带已批准显式模式的调用只在该次调用中使用该模式。

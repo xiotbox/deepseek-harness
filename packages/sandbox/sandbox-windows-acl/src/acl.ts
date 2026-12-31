@@ -22,10 +22,10 @@
  */
 
 import { createHash } from 'node:crypto'
-import { mkdirSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 
-import { allocOverlapped, allocPtrSlot, decodePtr, decodeUint8At, decodeUint16At, decodeUint32At, getTempPath, isInvalidHandle, isNullPtr, ptrAddress, sameSidAt, throwLastError, throwWin32 } from './ffi.ts'
+import { allocOverlapped, allocPtrSlot, decodePtr, decodeUint8At, decodeUint16At, decodeUint32At, encodeBytes, getTempPath, isInvalidHandle, isNullPtr, ptrAddress, sameSidAt, throwLastError, throwWin32 } from './ffi.ts'
 import type { NativePtr, Win32Bindings } from './ffi.ts'
 import * as abi from './win32-abi.ts'
 
@@ -90,8 +90,7 @@ export function lockFilePath(api: Win32Bindings, path: string): string {
  * @param action - the get-merge-set sequence to serialize.
  * @returns the action's result.
  */
-export function withPathLock<T>(api: Win32Bindings, path: string, action: () => T): T {
-  const lockPath = lockFilePath(api, path)
+function withLockFilePath<T>(api: Win32Bindings, lockPath: string, action: () => T): T {
   mkdirSync(dirname(lockPath), { recursive: true })
   const handle = api.createFileW(
     lockPath,
@@ -124,6 +123,20 @@ export function withPathLock<T>(api: Win32Bindings, path: string, action: () => 
   }
   if (api.closeHandle(handle) === 0) throwLastError(api, 'CloseHandle', `lock file ${lockPath}`)
   return result
+}
+
+/**
+ * Run `action` holding the per-path exclusive lock for `path`, derived from the
+ * current process temp directory. See {@link withLockFilePath} for the lock
+ * file contract; the reversible extra-root grants capture a stable lock path
+ * at grant time because the runner later rewrites TMP/TEMP to its private dir.
+ * @param api - the binding table.
+ * @param path - the protected directory (absolute).
+ * @param action - the get-merge-set sequence to serialize.
+ * @returns the action's result.
+ */
+export function withPathLock<T>(api: Win32Bindings, path: string, action: () => T): T {
+  return withLockFilePath(api, lockFilePath(api, path), action)
 }
 
 /**
@@ -374,6 +387,43 @@ function hasForeignGrant(oldAcl: NativePtr, sidPtr: NativePtr): boolean {
  * @param lowLabelSidPtr - the Low integrity SID the mandatory label names.
  * @param worldSidPtr - the Everyone SID the ambient-delete deny names.
  */
+function applyGrantWrite(
+  api: Win32Bindings,
+  path: string,
+  sidPtr: NativePtr,
+  lowLabelSidPtr: NativePtr,
+  worldSidPtr: NativePtr,
+): void {
+  const { oldAcl, labelAcl, descriptor } = readCurrentSecurity(api, path)
+  if (oldAcl !== null && labelAcl !== null
+    && hasExactGrant(oldAcl, sidPtr) && hasExactDeny(oldAcl, worldSidPtr)
+    && hasExactLabel(labelAcl, lowLabelSidPtr)) {
+    // The exact ACE, deny, and label stand: releasing the descriptor is the whole operation.
+    if (descriptor !== null) {
+      const freed = api.localFree(descriptor)
+      if (!isNullPtr(freed)) throwLastError(api, 'LocalFree', `grantWrite(${path}) descriptor`)
+    }
+    return
+  }
+  let label: NativePtr
+  try {
+    label = buildLowLabelAcl(api, lowLabelSidPtr)
+  } catch (error) {
+    // The read already owns a descriptor allocation; release it before the
+    // label failure propagates.
+    if (descriptor !== null) api.localFree(descriptor)
+    throw error
+  }
+  mergeAndApply(
+    api, path,
+    Buffer.concat([
+      buildExplicitAccess(worldSidPtr, abi.DENY_ACCESS, abi.FILE_DELETE_CHILD, abi.CONTAINER_INHERIT_ACE),
+      buildExplicitAccess(sidPtr, abi.GRANT_ACCESS, abi.GRANT_MASK),
+    ]),
+    oldAcl, { kind: 'apply', acl: label }, descriptor, 'grantWrite',
+  )
+}
+
 export function grantWrite(
   api: Win32Bindings,
   path: string,
@@ -382,34 +432,7 @@ export function grantWrite(
   worldSidPtr: NativePtr,
 ): void {
   withPathLock(api, path, () => {
-    const { oldAcl, labelAcl, descriptor } = readCurrentSecurity(api, path)
-    if (oldAcl !== null && labelAcl !== null
-      && hasExactGrant(oldAcl, sidPtr) && hasExactDeny(oldAcl, worldSidPtr)
-      && hasExactLabel(labelAcl, lowLabelSidPtr)) {
-      // The exact ACE, deny, and label stand: releasing the descriptor is the whole operation.
-      if (descriptor !== null) {
-        const freed = api.localFree(descriptor)
-        if (!isNullPtr(freed)) throwLastError(api, 'LocalFree', `grantWrite(${path}) descriptor`)
-      }
-      return
-    }
-    let label: NativePtr
-    try {
-      label = buildLowLabelAcl(api, lowLabelSidPtr)
-    } catch (error) {
-      // The read already owns a descriptor allocation; release it before the
-      // label failure propagates.
-      if (descriptor !== null) api.localFree(descriptor)
-      throw error
-    }
-    mergeAndApply(
-      api, path,
-      Buffer.concat([
-        buildExplicitAccess(worldSidPtr, abi.DENY_ACCESS, abi.FILE_DELETE_CHILD, abi.CONTAINER_INHERIT_ACE),
-        buildExplicitAccess(sidPtr, abi.GRANT_ACCESS, abi.GRANT_MASK),
-      ]),
-      oldAcl, { kind: 'apply', acl: label }, descriptor, 'grantWrite',
-    )
+    applyGrantWrite(api, path, sidPtr, lowLabelSidPtr, worldSidPtr)
   })
 }
 
@@ -428,21 +451,394 @@ export function grantWrite(
  * @param sidPtr - the capability SID whose ACEs are removed.
  * @returns whether an ACE removal was attempted (false when the directory carries no DACL at all).
  */
-export function revokeWrite(api: Win32Bindings, path: string, sidPtr: NativePtr): boolean {
-  return withPathLock(api, path, () => {
-    const { oldAcl, descriptor } = readCurrentSecurity(api, path)
-    if (oldAcl === null) {
-      if (descriptor !== null) {
-        const freed = api.localFree(descriptor)
-        if (!isNullPtr(freed)) throwLastError(api, 'LocalFree', `revokeWrite(${path}) descriptor`)
-      }
-      return false
+function applyRevokeWrite(api: Win32Bindings, path: string, sidPtr: NativePtr): boolean {
+  const { oldAcl, descriptor } = readCurrentSecurity(api, path)
+  if (oldAcl === null) {
+    if (descriptor !== null) {
+      const freed = api.localFree(descriptor)
+      if (!isNullPtr(freed)) throwLastError(api, 'LocalFree', `revokeWrite(${path}) descriptor`)
     }
-    mergeAndApply(
-      api, path, buildExplicitAccess(sidPtr, abi.REVOKE_ACCESS, 0), oldAcl,
-      hasForeignGrant(oldAcl, sidPtr) ? { kind: 'keep' } : { kind: 'clear' },
-      descriptor, 'revokeWrite',
-    )
+    return false
+  }
+  mergeAndApply(
+    api, path, buildExplicitAccess(sidPtr, abi.REVOKE_ACCESS, 0), oldAcl,
+    hasForeignGrant(oldAcl, sidPtr) ? { kind: 'keep' } : { kind: 'clear' },
+    descriptor, 'revokeWrite',
+  )
+  return true
+}
+
+export function revokeWrite(api: Win32Bindings, path: string, sidPtr: NativePtr): boolean {
+  return withPathLock(api, path, () => applyRevokeWrite(api, path, sidPtr))
+}
+
+/** One live invocation that currently holds a reversible extra-root grant. */
+interface ReversibleHolder {
+  /** Process id of the runner that added the ephemeral SID. */
+  pid: number
+  /** ISO time the holder registered (informational; liveness is the pid). */
+  startedAt: string
+}
+
+/** The pre-DSH DACL and label of one external extra root, kept across concurrent grants. */
+interface ReversibleSnapshot {
+  /** Base64 of the original DACL ACL bytes; null when the directory carried no DACL. */
+  dacl: string | null
+  /** Base64 of the original label ACL bytes; null when the directory carried no label. */
+  label: string | null
+  /** Whether the original security descriptor had SE_DACL_PROTECTED (inheritance disabled). */
+  daclProtected: boolean
+  /** Ephemeral-SID holders keyed by the SID's lower-case hex encoding. */
+  activeHolders: Record<string, ReversibleHolder>
+}
+
+/**
+ * The per-path snapshot file for a reversible extra-root grant, rooted in the
+ * caller's temp directory at grant time. Callers capture it when granting and
+ * pass the same path to the revoke because the runner rewrites TMP/TEMP to its
+ * private directory afterwards (GetTempPathW would otherwise change).
+ * @param api - the binding table.
+ * @param path - the protected directory (absolute).
+ * @returns the snapshot JSON file path.
+ */
+export function reversibleGrantSnapshotPath(api: Win32Bindings, path: string): string {
+  return lockFilePath(api, path).replace(/\.lock$/u, '.state.json')
+}
+
+/** The exclusive lock file belonging to one captured snapshot file. */
+function reversibleSnapshotLockPath(snapshotPath: string): string {
+  return snapshotPath.replace(/\.state\.json$/u, '.lock')
+}
+
+/** Copy one in-memory ACL block into a Node buffer. */
+function readAclBytes(acl: NativePtr, label: string): Buffer {
+  const size = decodeUint16At(acl, 2)
+  if (size < 8 || size > 1_048_576) throw new Error(`${label}: unexpected ACL size ${size}`)
+  const bytes = Buffer.allocUnsafe(size)
+  for (let index = 0; index < size; index++) bytes[index] = decodeUint8At(acl, index)
+  return bytes
+}
+
+/** Allocate a native block from ACL bytes. */
+function allocateAclBytes(api: Win32Bindings, bytes: Buffer, label: string): NativePtr {
+  const ptr = api.localAlloc(abi.LPTR, bytes.length)
+  if (isNullPtr(ptr)) throwLastError(api, 'LocalAlloc', label)
+  try {
+    encodeBytes(ptr, bytes)
+  } catch (error) {
+    api.localFree(ptr)
+    throw error
+  }
+  return ptr
+}
+
+function writeReversibleSnapshot(file: string, snapshot: ReversibleSnapshot): void {
+  const temp = `${file}.tmp`
+  writeFileSync(temp, JSON.stringify({ version: 2, ...snapshot }))
+  renameSync(temp, file)
+}
+
+function readReversibleSnapshot(file: string): ReversibleSnapshot | undefined {
+  if (!existsSync(file)) return undefined
+  const raw: unknown = JSON.parse(readFileSync(file, 'utf8'))
+  if (typeof raw !== 'object' || raw === null) throw new Error(`reversible grant snapshot is invalid: ${file}`)
+  const { dacl, label, daclProtected, activeHolders } = raw as {
+    dacl?: unknown
+    label?: unknown
+    daclProtected?: unknown
+    activeHolders?: unknown
+  }
+  if (!(dacl === null || typeof dacl === 'string') || !(label === null || typeof label === 'string')) {
+    throw new Error(`reversible grant snapshot is invalid: ${file}`)
+  }
+  if (daclProtected !== undefined && typeof daclProtected !== 'boolean') {
+    throw new Error(`reversible grant snapshot is invalid: ${file}`)
+  }
+  const holders: Record<string, ReversibleHolder> = {}
+  if (activeHolders !== undefined) {
+    if (typeof activeHolders !== 'object' || activeHolders === null || Array.isArray(activeHolders)) {
+      throw new Error(`reversible grant snapshot is invalid: ${file}`)
+    }
+    for (const [sid, value] of Object.entries(activeHolders as Record<string, unknown>)) {
+      if (typeof value !== 'object' || value === null) throw new Error(`reversible grant snapshot is invalid: ${file}`)
+      const holder = value as { pid?: unknown; startedAt?: unknown }
+      if (typeof holder.pid !== 'number' || !Number.isInteger(holder.pid) || holder.pid <= 0
+        || typeof holder.startedAt !== 'string') {
+        throw new Error(`reversible grant snapshot is invalid: ${file}`)
+      }
+      holders[sid] = { pid: holder.pid, startedAt: holder.startedAt }
+    }
+  }
+  // Version-1 snapshots (before R3) carry no protection/ownership fields.
+  return { dacl, label, daclProtected: daclProtected === true, activeHolders: holders }
+}
+
+/** Hex key of the SID embedded in one ACE record at `offset`. */
+function aceSidHex(bytes: Buffer, offset: number): string {
+  const subAuthorities = bytes[offset + 9] ?? 0
+  const length = 8 + subAuthorities * 4
+  return bytes.subarray(offset + 8, offset + 8 + length).toString('hex')
+}
+
+/** The hex SID keys of every capability (GRANT_MASK) allow ACE in an ACL buffer. */
+function grantSidHexes(acl: Buffer): Set<string> {
+  const sids = new Set<string>()
+  if (acl.length < 8) return sids
+  const count = acl.readUInt16LE(4)
+  let offset = 8
+  for (let index = 0; index < count; index++) {
+    if (offset + 4 > acl.length) break
+    const size = acl.readUInt16LE(offset + 2)
+    if (size < 4 || offset + size > acl.length) break
+    if (acl[offset] === abi.ACCESS_ALLOWED_ACE_TYPE && acl.readUInt32LE(offset + 4) === abi.GRANT_MASK) {
+      sids.add(aceSidHex(acl, offset))
+    }
+    offset += size
+  }
+  return sids
+}
+
+/** Hex key of a native SID pointer (same encoding {@link aceSidHex} produces). */
+function sidHexFromPtr(sidPtr: NativePtr): string {
+  const subAuthorities = decodeUint8At(sidPtr, 1)
+  const length = 8 + subAuthorities * 4
+  let hex = ''
+  for (let index = 0; index < length; index++) hex += decodeUint8At(sidPtr, index).toString(16).padStart(2, '0')
+  return hex
+}
+
+/** Copy a holders map without one key (avoids dynamic delete). */
+function withoutHolder(
+  holders: Record<string, ReversibleHolder>,
+  sidHex: string,
+): Record<string, ReversibleHolder> {
+  const next: Record<string, ReversibleHolder> = {}
+  for (const [key, value] of Object.entries(holders)) {
+    if (key !== sidHex) next[key] = value
+  }
+  return next
+}
+
+/** Whether a process id currently exists; EPERM still means the process exists. */
+function isProcessAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0)
     return true
+  } catch (error: unknown) {
+    return (error as NodeJS.ErrnoException).code === 'EPERM'
+  }
+}
+
+/** Whether a SID hex key is one of the ephemeral `S-1-4-x-y-2` capability SIDs. */
+function isEphemeralSidHex(hex: string): boolean {
+  if (hex.length !== 40) return false
+  const bytes = Buffer.from(hex, 'hex')
+  if (bytes.length !== 20 || bytes[0] !== 1 || bytes[1] !== 3) return false
+  let authority = 0
+  for (let index = 2; index < 8; index++) authority = authority * 256 + (bytes[index] ?? 0)
+  return authority === 4 && bytes.readUInt32LE(16) === 2
+}
+
+/** Render a SID hex key (the {@link aceSidHex} encoding) as an SDDL string. */
+function sidStringFromHex(hex: string): string {
+  const bytes = Buffer.from(hex, 'hex')
+  const count = bytes[1] ?? 0
+  let authority = 0n
+  for (let index = 2; index < 8; index++) authority = (authority << 8n) | BigInt(bytes[index] ?? 0)
+  const parts = [String(bytes[0] ?? 1), authority.toString()]
+  for (let index = 0; index < count; index++) parts.push(String(bytes.readUInt32LE(8 + index * 4)))
+  return `S-${parts.join('-')}`
+}
+
+/** Revoke one capability SID named by its hex key (used for dead holders/orphans). */
+function revokeSidByHex(api: Win32Bindings, path: string, hex: string): void {
+  const sidString = sidStringFromHex(hex)
+  const slot = allocPtrSlot()
+  if (api.convertStringSidToSidW(sidString, slot) === 0) throwLastError(api, 'ConvertStringSidToSidW', sidString)
+  const sid = decodePtr(slot)
+  if (sid === null) throwLastError(api, 'ConvertStringSidToSidW', sidString)
+  try {
+    applyRevokeWrite(api, path, sid)
+  } finally {
+    api.localFree(sid)
+  }
+}
+
+/**
+ * Reconcile the snapshot's activeHolders with reality while the per-path lock is
+ * held: revoke the ACE of every holder whose process is gone, then revoke any
+ * ephemeral (`S-1-4-x-y-2`) capability SID present in the DACL that belongs to
+ * no live holder (orphan from a crash / a pre-R3 snapshot). A concurrent live
+ * holder is left untouched.
+ * @param api - the binding table.
+ * @param path - the external directory being reconciled.
+ * @param snapshot - the loaded snapshot whose activeHolders are updated in memory.
+ */
+function reconcileReversibleHolders(api: Win32Bindings, path: string, snapshot: ReversibleSnapshot): void {
+  for (const [sidHex, holder] of Object.entries(snapshot.activeHolders)) {
+    if (isProcessAlive(holder.pid)) continue
+    snapshot.activeHolders = withoutHolder(snapshot.activeHolders, sidHex)
+    revokeSidByHex(api, path, sidHex)
+  }
+  const probe = readCurrentSecurity(api, path)
+  const current = probe.oldAcl === null ? new Set<string>() : grantSidHexes(readAclBytes(probe.oldAcl, 'DACL'))
+  if (probe.descriptor !== null) api.localFree(probe.descriptor)
+  for (const sidHex of current) {
+    if (!isEphemeralSidHex(sidHex)) continue
+    if (Object.hasOwn(snapshot.activeHolders, sidHex)) continue
+    revokeSidByHex(api, path, sidHex)
+  }
+}
+
+/** SE_DACL_PROTECTED from the SECURITY_DESCRIPTOR control word (WORD at offset 2). */
+function daclIsProtected(descriptor: NativePtr | null): boolean {
+  return descriptor !== null && (decodeUint16At(descriptor, 2) & abi.SE_DACL_PROTECTED) !== 0
+}
+
+/**
+ * Keep only the EXPLICIT ACEs of an ACL (drop `INHERITED_ACE` entries).
+ * GetNamedSecurityInfoW returns the effective ACL including inherited ACEs;
+ * passing those back to SetNamedSecurityInfoW would turn them into explicit
+ * duplicates. With only explicit ACEs restored, Windows re-merges the parent's
+ * inheritable ACEs exactly as before the grant.
+ */
+function explicitOnlyAcl(bytes: Buffer): Buffer {
+  if (bytes.length < 8) return bytes
+  const count = bytes.readUInt16LE(4)
+  const kept: Buffer[] = []
+  let offset = 8
+  for (let index = 0; index < count; index++) {
+    if (offset + 4 > bytes.length) break
+    const size = bytes.readUInt16LE(offset + 2)
+    if (size < 4 || offset + size > bytes.length) break
+    const aceFlags = bytes[offset + 1] ?? 0
+    if ((aceFlags & abi.INHERITED_ACE) === 0) kept.push(bytes.subarray(offset, offset + size))
+    offset += size
+  }
+  const out = Buffer.alloc(8 + kept.reduce((total, ace) => total + ace.length, 0))
+  bytes.copy(out, 0, 0, 8)
+  out.writeUInt16LE(out.length, 2)
+  out.writeUInt16LE(kept.length, 4)
+  let position = 8
+  for (const ace of kept) {
+    ace.copy(out, position)
+    position += ace.length
+  }
+  return out
+}
+
+/** Put the recorded pre-DSH DACL and label back in one SetNamedSecurityInfoW call. */
+function restoreReversibleSnapshot(api: Win32Bindings, path: string, snapshot: ReversibleSnapshot): void {
+  const daclBytes = snapshot.dacl === null ? null : explicitOnlyAcl(Buffer.from(snapshot.dacl, 'base64'))
+  const labelBytes = snapshot.label === null ? null : explicitOnlyAcl(Buffer.from(snapshot.label, 'base64'))
+  let daclPtr: NativePtr | null = null
+  let labelPtr: NativePtr | null = null
+  try {
+    if (daclBytes !== null) daclPtr = allocateAclBytes(api, daclBytes, 'reversible DACL')
+    if (labelBytes !== null) labelPtr = allocateAclBytes(api, labelBytes, 'reversible label ACL')
+    // Restore the DACL together with its protection state: a protected DACL
+    // (inheritance disabled) must stay protected or Windows would re-merge the
+    // parent's inheritable ACEs and widen the directory's access.
+    const daclInformation = abi.DACL_SECURITY_INFORMATION | (snapshot.daclProtected
+      ? abi.PROTECTED_DACL_SECURITY_INFORMATION
+      : abi.UNPROTECTED_DACL_SECURITY_INFORMATION)
+    const result = api.setNamedSecurityInfoW(
+      path, abi.SE_FILE_OBJECT, daclInformation | abi.LABEL_SECURITY_INFORMATION,
+      null, null, daclPtr, labelPtr,
+    )
+    if (result !== abi.ERROR_SUCCESS) throwWin32(api, 'SetNamedSecurityInfoW', result, `revokeWriteReversible(${path})`)
+  } finally {
+    if (daclPtr !== null) api.localFree(daclPtr)
+    if (labelPtr !== null) api.localFree(labelPtr)
+  }
+}
+
+/**
+ * Grant an external extra root reversibly. A per-path snapshot under the ACL
+ * lock root records the pre-grant DACL with its protection state
+ * (`SE_DACL_PROTECTED`), its integrity-label ACL, and the live ephemeral-SID
+ * holders. While the per-path lock is held, dead holders and orphan
+ * `S-1-4-x-y-2` SIDs are reclaimed (crash self-heal), the current process is
+ * registered as a holder, and the ordinary capability grant is applied.
+ * @param api - the binding table.
+ * @param path - the external directory that receives the grant.
+ * @param sidPtr - the ephemeral capability SID the ACE names.
+ * @param lowLabelSidPtr - the Low integrity SID the mandatory label names.
+ * @param worldSidPtr - the Everyone SID the ambient-delete deny names.
+ * @param snapshotPath - the stable snapshot file path captured for the revocation.
+ */
+export function grantWriteReversible(
+  api: Win32Bindings,
+  path: string,
+  sidPtr: NativePtr,
+  lowLabelSidPtr: NativePtr,
+  worldSidPtr: NativePtr,
+  snapshotPath: string,
+): void {
+  withLockFilePath(api, reversibleSnapshotLockPath(snapshotPath), () => {
+    let snapshot = readReversibleSnapshot(snapshotPath)
+    if (snapshot === undefined) {
+      const probe = readCurrentSecurity(api, path)
+      try {
+        snapshot = {
+          dacl: probe.oldAcl === null ? null : readAclBytes(probe.oldAcl, 'DACL').toString('base64'),
+          label: probe.labelAcl === null ? null : readAclBytes(probe.labelAcl, 'label ACL').toString('base64'),
+          daclProtected: daclIsProtected(probe.descriptor),
+          activeHolders: {},
+        }
+      } finally {
+        if (probe.descriptor !== null) api.localFree(probe.descriptor)
+      }
+    }
+    // Reclaim dead holders and orphan ephemeral SIDs before adding ours (a
+    // previous runner may have been force-killed without revoking).
+    reconcileReversibleHolders(api, path, snapshot)
+    snapshot.activeHolders[sidHexFromPtr(sidPtr)] = { pid: process.pid, startedAt: new Date().toISOString() }
+    writeReversibleSnapshot(snapshotPath, snapshot)
+    applyGrantWrite(api, path, sidPtr, lowLabelSidPtr, worldSidPtr)
+  })
+}
+
+/**
+ * Undo one {@link grantWriteReversible} grant. Dead holders and orphan
+ * ephemeral SIDs are reclaimed first. While another live holder (or a new
+ * capability grant absent from the baseline) remains, only our ACE is removed
+ * — the shared Low label and delete deny stay for the sibling. When the last
+ * live holder leaves, the snapshot DACL is restored with its original
+ * `SE_DACL_PROTECTED` state (explicit ACEs plus the original Everyone
+ * delete-child ACE) and the original integrity-label ACL in one call, then the
+ * snapshot is removed.
+ * @param api - the binding table.
+ * @param path - the external directory whose grant is revoked.
+ * @param sidPtr - the ephemeral capability SID to remove.
+ * @param snapshotPath - the snapshot file path captured at grant time.
+ */
+export function revokeWriteReversible(api: Win32Bindings, path: string, sidPtr: NativePtr, snapshotPath: string): void {
+  withLockFilePath(api, reversibleSnapshotLockPath(snapshotPath), () => {
+    const snapshot = readReversibleSnapshot(snapshotPath)
+    if (snapshot === undefined) {
+      applyRevokeWrite(api, path, sidPtr)
+      return
+    }
+    // First reclaim dead holders and orphan ephemeral SIDs (crash self-heal),
+    // while our own still-registered (live) holder is left intact.
+    reconcileReversibleHolders(api, path, snapshot)
+    const ourSid = sidHexFromPtr(sidPtr)
+    snapshot.activeHolders = withoutHolder(snapshot.activeHolders, ourSid)
+    const probe = readCurrentSecurity(api, path)
+    const currentGrants = probe.oldAcl === null ? new Set<string>() : grantSidHexes(readAclBytes(probe.oldAcl, 'DACL'))
+    if (probe.descriptor !== null) api.localFree(probe.descriptor)
+    const baseline = snapshot.dacl === null ? new Set<string>() : grantSidHexes(Buffer.from(snapshot.dacl, 'base64'))
+    const otherNewGrant = [...currentGrants].some(sid => sid !== ourSid && !baseline.has(sid))
+    // A still-live CONCURRENT ephemeral grant (or any capability grant that was
+    // not in the first grant's baseline) keeps the shared state alive; persist
+    // the holders that remain so their eventual revoke restores the snapshot.
+    if (otherNewGrant || Object.keys(snapshot.activeHolders).length > 0) {
+      applyRevokeWrite(api, path, sidPtr)
+      writeReversibleSnapshot(snapshotPath, snapshot)
+      return
+    }
+    restoreReversibleSnapshot(api, path, snapshot)
+    rmSync(snapshotPath, { force: true })
   })
 }

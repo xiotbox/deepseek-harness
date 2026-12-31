@@ -4,12 +4,15 @@
  * override kit (fold + write path) every enforcing capability reads.
  */
 
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync } from 'node:fs'
+import { spawnSync } from 'node:child_process'
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join, resolve, sep } from 'node:path'
+import { join, relative, resolve, sep } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
+import type { SandboxPolicy } from '@deepseek-ai/dsh-sandbox'
+import { LocalSandboxProvider } from '@deepseek-ai/dsh-sandbox-local'
 import { SESSION_FORMAT_VERSION, Session, SessionId } from '@deepseek-ai/dsh-session'
 import SandboxPolicyService, { SANDBOX_MODES, setSandboxMode } from '@deepseek-ai/dsh-sandbox-policy'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
@@ -247,5 +250,255 @@ describe('the sandbox/mode session kit', () => {
     const modeEvents = session.snapshotEvents().filter(e => e.type === 'sandbox/mode')
     expect(modeEvents).toHaveLength(1)
     expect(modeEvents[0]?.data).toEqual({ mode: 'danger-full-access' })
+  })
+})
+
+describe('additionalWritableRoots wiring (B2)', () => {
+  const gitAvailable = spawnSync('git', ['--version'], { encoding: 'utf8' }).status === 0
+
+  it('validates non-empty absolute paths, dedupes, and only passes them through under workspace-write', async () => {
+    const ctx = await mounted({ mode: 'workspace-write', workspaceRoot: '/fallback' })
+    expect(ctx.sandboxPolicy.resolve({
+      additionalWritableRoots: ['/extra/a', '/extra/a', '  /extra/b  '],
+    }).additionalWritableRoots).toEqual(['/extra/a', '/extra/b'])
+    expect(ctx.sandboxPolicy.resolve({ mode: 'read-only', additionalWritableRoots: ['/extra/a'] }))
+      .toEqual({ mode: 'read-only', workspaceRoot: '/fallback' })
+    expect(ctx.sandboxPolicy.resolve({ mode: 'danger-full-access', additionalWritableRoots: ['/extra/a'] }))
+      .toEqual({ mode: 'danger-full-access', workspaceRoot: '/fallback' })
+    expect(() => ctx.sandboxPolicy.resolve({ additionalWritableRoots: ['relative/extra'] }))
+      .toThrow(/non-empty absolute paths/u)
+    expect(() => ctx.sandboxPolicy.resolve({ additionalWritableRoots: ['   '] }))
+      .toThrow(/non-empty absolute paths/u)
+    expect(() => ctx.sandboxPolicy.resolve({ additionalWritableRoots: [''] }))
+      .toThrow(/non-empty absolute paths/u)
+  })
+
+  it.skipIf(!gitAvailable)('auto-adds a linked Git worktree gitdir and commondir under workspace-write only', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'dsh-policy-worktree-'))
+    try {
+      const main = join(root, 'main')
+      const worktree = join(root, 'linked')
+      mkdirSync(main)
+      const git = (args: string[]) => spawnSync('git', args, { encoding: 'utf8', timeout: 120_000 })
+      expect(git(['init', '--quiet', main]).status).toBe(0)
+      writeFileSync(join(main, 'a.txt'), 'a')
+      expect(git(['-C', main, 'add', '-A']).status).toBe(0)
+      expect(git(['-C', main, '-c', 'user.name=Policy Test', '-c', 'user.email=policy@example.invalid', 'commit', '--quiet', '-m', 'init']).status).toBe(0)
+      const added = git(['-C', main, 'worktree', 'add', '--quiet', '-b', 'linked-branch', worktree])
+      expect(added.status, added.stderr).toBe(0)
+
+      const ctx = await mounted({ mode: 'workspace-write', workspaceRoot: worktree })
+      const gitDir = realpathSync.native(join(main, '.git', 'worktrees', 'linked'))
+      const commonDir = realpathSync.native(join(main, '.git'))
+      expect(ctx.sandboxPolicy.resolve().additionalWritableRoots).toEqual([gitDir, commonDir])
+      expect(ctx.sandboxPolicy.resolve({ mode: 'read-only' }).additionalWritableRoots).toBeUndefined()
+      expect(ctx.sandboxPolicy.resolve({ additionalWritableRoots: ['/custom', gitDir] }).additionalWritableRoots)
+        .toEqual(['/custom', gitDir, commonDir])
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('does not auto-grant an ancestor directory named by a crafted .git file', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'dsh-policy-worktree-escape-'))
+    try {
+      const workspace = join(root, 'ws')
+      mkdirSync(workspace)
+      writeFileSync(join(workspace, '.git'), `gitdir: ${root}\n`)
+      const ctx = await mounted({ mode: 'workspace-write', workspaceRoot: workspace })
+      expect(ctx.sandboxPolicy.resolve().additionalWritableRoots).toBeUndefined()
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('feeds resolved extra roots into the Windows ACL runner argv through LocalSandboxProvider.confine()', async () => {
+    const ctx = await mounted({ mode: 'workspace-write', workspaceRoot: '/fallback' })
+    await ctx.plugin(LocalSandboxProvider, {})
+    const sandbox = ctx.sandbox as LocalSandboxProvider
+    sandbox.internals = { platform: 'win32', windowsAclRunnerArgs: ['node', 'windows-acl-runner.js'] }
+    const resolved = ctx.sandboxPolicy.resolve({ additionalWritableRoots: ['/extra/a', '/extra/a', '/extra/b'] })
+    if (resolved.mode !== 'workspace-write') throw new Error('expected a workspace-write policy')
+    const policy: SandboxPolicy = { ...resolved, mode: 'workspace-write' }
+    expect(policy.additionalWritableRoots).toEqual(['/extra/a', '/extra/b'])
+    const confined = await sandbox.confine(['true'], policy)
+    expect(confined.argv).toEqual([
+      'node', 'windows-acl-runner.js',
+      '--workspace', '/fallback',
+      '--temp', tmpdir(),
+      '--mode', 'workspace-write',
+      '--extra-writable-root', '/extra/a',
+      '--extra-writable-root', '/extra/b',
+      '--',
+      'true',
+    ])
+    const readOnly = ctx.sandboxPolicy.resolve({ mode: 'read-only', additionalWritableRoots: ['/extra/a'] })
+    if (readOnly.mode !== 'read-only') throw new Error('expected a read-only policy')
+    const readOnlyPolicy: SandboxPolicy = { ...readOnly, mode: 'read-only' }
+    expect(readOnly.additionalWritableRoots).toBeUndefined()
+    expect((await sandbox.confine(['true'], readOnlyPolicy)).argv).not.toContain('--extra-writable-root')
+  })
+})
+
+async function createLinkedWorktree(root: string): Promise<{ main: string; linked: string }> {
+  const main = join(root, 'main')
+  const linked = join(root, 'linked')
+  mkdirSync(main)
+  const git = (args: string[]) => spawnSync('git', args, { encoding: 'utf8', timeout: 120_000 })
+  expect(git(['init', '--quiet', main]).status).toBe(0)
+  writeFileSync(join(main, 'a.txt'), 'a')
+  expect(git(['-C', main, 'add', '-A']).status).toBe(0)
+  expect(git(['-C', main, '-c', 'user.name=Policy Test', '-c', 'user.email=policy@example.invalid', 'commit', '--quiet', '-m', 'init']).status).toBe(0)
+  const added = git(['-C', main, 'worktree', 'add', '--quiet', '-b', 'linked-branch', linked])
+  expect(added.status, added.stderr).toBe(0)
+  return { main, linked }
+}
+
+describe('git worktree root derivation rejects symlinked metadata (R3 B2)', () => {
+  const gitAvailable = spawnSync('git', ['--version'], { encoding: 'utf8' }).status === 0
+
+  it.skipIf(!gitAvailable)('rejects a .git symlink/reparse point that borrows another worktree gitfile', async (ctx) => {
+    const root = mkdtempSync(join(tmpdir(), 'dsh-policy-gitlink-'))
+    try {
+      const { linked } = await createLinkedWorktree(root)
+      const evil = join(root, 'evil-workspace')
+      mkdirSync(evil)
+      let kind = ''
+      try {
+        symlinkSync(join(linked, '.git'), join(evil, '.git'), 'file')
+        kind = 'file'
+      } catch {
+        // Windows without SeCreateSymbolicLinkPrivilege: still cover a reparse point via junction.
+      }
+      if (kind === '') {
+        try {
+          symlinkSync(linked, join(evil, '.git'), 'junction')
+          kind = 'junction'
+        } catch {
+          // No reparse point can be created on this host.
+        }
+      }
+      if (kind === '') { ctx.skip(); return }
+      const ctx2 = await mounted({ mode: 'workspace-write', workspaceRoot: evil })
+      expect(ctx2.sandboxPolicy.resolve().additionalWritableRoots).toBeUndefined()
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it.skipIf(!gitAvailable)('rejects symlinked commondir and gitdir metadata files inside a worktree gitdir', async (ctx) => {
+    const root = mkdtempSync(join(tmpdir(), 'dsh-policy-gitmeta-'))
+    try {
+      const { main } = await createLinkedWorktree(root)
+      const realGitDir = join(main, '.git', 'worktrees', 'linked')
+      const originalHead = readFileSync(join(realGitDir, 'HEAD'))
+      const originalCommon = readFileSync(join(realGitDir, 'commondir'))
+
+      // Probe whether file symlinks are permitted on this host.
+      const probe = join(root, 'symlink-probe')
+      writeFileSync(probe, 'x')
+      const probeLink = join(root, 'symlink-probe-link')
+      let canSymlink = true
+      try { symlinkSync(probe, probeLink, 'file') } catch { canSymlink = false }
+      if (!canSymlink) { ctx.skip(); return }
+
+      // commondir is a symlink to the real commondir file.
+      const fakeA = join(main, '.git', 'worktrees', 'linked-fake-commondir')
+      mkdirSync(fakeA)
+      writeFileSync(join(fakeA, 'HEAD'), originalHead)
+      const evilA = join(root, 'evil-commondir')
+      mkdirSync(evilA)
+      writeFileSync(join(evilA, '.git'), `gitdir: ${fakeA}\n`)
+      writeFileSync(join(fakeA, 'gitdir'), `${join(evilA, '.git')}\n`)
+      symlinkSync(join(realGitDir, 'commondir'), join(fakeA, 'commondir'), 'file')
+      const ctxA = await mounted({ mode: 'workspace-write', workspaceRoot: evilA })
+      expect(ctxA.sandboxPolicy.resolve().additionalWritableRoots).toBeUndefined()
+
+      // gitdir backlink file is a symlink to a file naming this workspace's
+      // .git, so following it would otherwise pass the backlink check.
+      const fakeB = join(main, '.git', 'worktrees', 'linked-fake-gitdir')
+      mkdirSync(fakeB)
+      writeFileSync(join(fakeB, 'HEAD'), originalHead)
+      writeFileSync(join(fakeB, 'commondir'), originalCommon)
+      const evilB = join(root, 'evil-gitdir')
+      mkdirSync(evilB)
+      writeFileSync(join(evilB, '.git'), `gitdir: ${fakeB}\n`)
+      const backlinkTarget = join(root, 'backlink-target.txt')
+      writeFileSync(backlinkTarget, `${join(evilB, '.git')}\n`)
+      symlinkSync(backlinkTarget, join(fakeB, 'gitdir'), 'file')
+      const ctxB = await mounted({ mode: 'workspace-write', workspaceRoot: evilB })
+      expect(ctxB.sandboxPolicy.resolve().additionalWritableRoots).toBeUndefined()
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+})
+
+describe('git worktree root derivation rejects forged plain-gitfile metadata (R4)', () => {
+  const gitAvailable = spawnSync('git', ['--version'], { encoding: 'utf8' }).status === 0
+
+  it.skipIf(!gitAvailable)('rejects an in-workspace fake gitdir whose commondir (absolute or relative) names another repo .git', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'dsh-policy-forged-in-'))
+    try {
+      const { main } = await createLinkedWorktree(root)
+      const otherCommon = join(main, '.git')
+      for (const kind of ['absolute', 'relative'] as const) {
+        const ws = join(root, `forged-ws-${kind}`)
+        mkdirSync(ws)
+        const gitDir = join(ws, 'fakegitdir')
+        mkdirSync(gitDir)
+        writeFileSync(join(gitDir, 'HEAD'), 'ref: refs/heads/main\n')
+        writeFileSync(join(ws, '.git'), `gitdir: ${gitDir}\n`)
+        writeFileSync(join(gitDir, 'gitdir'), `${join(ws, '.git')}\n`)
+        const commonRef = kind === 'absolute' ? otherCommon : relative(gitDir, otherCommon)
+        writeFileSync(join(gitDir, 'commondir'), `${commonRef}\n`)
+        const ctx = await mounted({ mode: 'workspace-write', workspaceRoot: ws })
+        expect(ctx.sandboxPolicy.resolve().additionalWritableRoots).toBeUndefined()
+      }
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it.skipIf(!gitAvailable)('rejects a forged gitdir outside the workspace that is not a <commonDir>/worktrees/<name> child', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'dsh-policy-forged-outside-'))
+    try {
+      const { main } = await createLinkedWorktree(root)
+      const otherCommon = join(main, '.git')
+      const ws = join(root, 'forged-outside-ws')
+      mkdirSync(ws)
+      // A plain worktree-shaped fake dir outside both the workspace and the other repo's .git/worktrees.
+      const gitDir = join(root, 'fakegitdir')
+      mkdirSync(gitDir)
+      writeFileSync(join(gitDir, 'HEAD'), 'ref: refs/heads/main\n')
+      writeFileSync(join(ws, '.git'), `gitdir: ${gitDir}\n`)
+      writeFileSync(join(gitDir, 'gitdir'), `${join(ws, '.git')}\n`)
+      writeFileSync(join(gitDir, 'commondir'), `${otherCommon}\n`)
+      const ctx = await mounted({ mode: 'workspace-write', workspaceRoot: ws })
+      expect(ctx.sandboxPolicy.resolve().additionalWritableRoots).toBeUndefined()
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('rejects a worktree-shaped gitdir whose commonDir/objects is not a real directory', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'dsh-policy-forged-objects-'))
+    try {
+      const common = join(root, 'common')
+      mkdirSync(join(common, 'worktrees'), { recursive: true })
+      writeFileSync(join(common, 'objects'), 'not a directory\n')
+      const ws = join(root, 'forged-ws')
+      mkdirSync(ws)
+      const gitDir = join(common, 'worktrees', 'x')
+      mkdirSync(gitDir)
+      writeFileSync(join(gitDir, 'HEAD'), 'ref: refs/heads/main\n')
+      writeFileSync(join(ws, '.git'), `gitdir: ${gitDir}\n`)
+      writeFileSync(join(gitDir, 'gitdir'), `${join(ws, '.git')}\n`)
+      writeFileSync(join(gitDir, 'commondir'), `${common}\n`)
+      const ctx = await mounted({ mode: 'workspace-write', workspaceRoot: ws })
+      expect(ctx.sandboxPolicy.resolve().additionalWritableRoots).toBeUndefined()
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
   })
 })
