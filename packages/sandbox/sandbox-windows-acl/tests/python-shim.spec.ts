@@ -6,7 +6,7 @@
  */
 
 import { spawnSync } from 'node:child_process'
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -82,5 +82,73 @@ describe.skipIf(!isWin32 || python === null)('windows-acl Python 3.13 sitecustom
     expect(inactive.status, String(inactive.stderr)).toBe(0)
     expect(inactive.stdout).toContain('CHAIN=1')
     expect(acl(join(inactiveDir, 'mk700'))).toContain('owner rights')
+  }, 60_000)
+
+  it('guards against two shim copies chaining into each other forever', () => {
+    const copyA = join(scratch, 'shim-copy-a')
+    const copyB = join(scratch, 'shim-copy-b')
+    const runDir = join(scratch, 'shim-copy-run')
+    mkdirSync(copyA)
+    mkdirSync(copyB)
+    mkdirSync(runDir)
+    copyFileSync(join(shimDir, 'sitecustomize.py'), join(copyA, 'sitecustomize.py'))
+    copyFileSync(join(shimDir, 'sitecustomize.py'), join(copyB, 'sitecustomize.py'))
+    const env: NodeJS.ProcessEnv = { ...process.env, PYTHONPATH: `${copyA};${copyB}`, DSH_WINDOWS_ACL_SANDBOX: '1' }
+    const result = spawnSync(python!, ['-c', [
+      'import os, sys, tempfile',
+      "print('LOADED=' + os.path.basename(os.path.dirname(sys.modules['sitecustomize'].__file__)))",
+      "d = tempfile.mkdtemp(); open(os.path.join(d, 'x'), 'w').write('ok'); print('GUARD_OK')",
+    ].join('\n'), runDir], { encoding: 'utf8', timeout: 30_000, env })
+    expect(result.status, result.stderr).toBe(0)
+    expect(result.stdout).toContain('GUARD_OK')
+    expect(result.stdout).toContain('LOADED=shim-copy-a')
+    expect(result.stderr).not.toContain('RecursionError')
+  }, 60_000)
+
+  it('chains a sitecustomize found on the empty sys.path entry (cwd)', () => {
+    const cwdChain = join(scratch, 'cwd-chain')
+    mkdirSync(cwdChain)
+    writeFileSync(join(cwdChain, 'sitecustomize.py'), "import os\nos.environ['DSH_CWD_CHAINED'] = '1'\n")
+    const env: NodeJS.ProcessEnv = { ...process.env, PYTHONPATH: shimDir, DSH_WINDOWS_ACL_SANDBOX: '1' }
+    // The interpreter inserts '' (cwd) into sys.path after site init; execute
+    // the shim again now so its chain loop sees that empty entry and picks up
+    // the sitecustomize.py in the cwd.
+    const result = spawnSync(python!, ['-c', [
+      'import importlib.util, os, sys',
+      "spec = importlib.util.spec_from_file_location('dsh_acl_shim_chain_again', sys.argv[1])",
+      'module = importlib.util.module_from_spec(spec)',
+      'spec.loader.exec_module(module)',
+      "print('CWD_CHAIN=' + str(os.environ.get('DSH_CWD_CHAINED')))",
+      "print('SHIM=' + str(getattr(sys.modules.get('sitecustomize'), '__file__', '')))",
+      "os.mkdir(os.path.join(os.getcwd(), 'cwd-mk700'), 0o700)",
+    ].join('\n'), join(shimDir, 'sitecustomize.py')], { encoding: 'utf8', timeout: 30_000, env, cwd: cwdChain })
+    expect(result.status, result.stderr).toBe(0)
+    expect(result.stdout).toContain('CWD_CHAIN=1')
+    expect(result.stdout).toContain(join(shimDir, 'sitecustomize.py'))
+    expect(acl(join(cwdChain, 'cwd-mk700'))).not.toContain('owner rights')
+  }, 60_000)
+
+  it('registers the host sitecustomize as sys.modules["sitecustomize"] while it runs and restores the shim after', () => {
+    const hostDir = join(scratch, 'host-modules')
+    mkdirSync(hostDir)
+    writeFileSync(join(hostDir, 'sitecustomize.py'), [
+      'import dataclasses',
+      'import sys',
+      'print("HOST_SAW_SELF=" + str(sys.modules.get("sitecustomize") is sys.modules[__name__]))',
+      '@dataclasses.dataclass',
+      'class Probe:',
+      '    value: int = 1',
+      'print("HOST_DATACLASS=" + str(Probe(1).value))',
+      '',
+    ].join('\n'))
+    const env: NodeJS.ProcessEnv = { ...process.env, PYTHONPATH: `${shimDir};${hostDir}`, DSH_WINDOWS_ACL_SANDBOX: '1' }
+    const result = spawnSync(python!, ['-c', [
+      'import sys',
+      'print("AFTER_CHAIN=" + str(getattr(sys.modules.get("sitecustomize"), "__file__", "")))',
+    ].join('\n')], { encoding: 'utf8', timeout: 30_000, env })
+    expect(result.status, result.stderr).toBe(0)
+    expect(result.stdout).toContain('HOST_SAW_SELF=True')
+    expect(result.stdout).toContain('HOST_DATACLASS=1')
+    expect(result.stdout).toContain(join(shimDir, 'sitecustomize.py'))
   }, 60_000)
 })

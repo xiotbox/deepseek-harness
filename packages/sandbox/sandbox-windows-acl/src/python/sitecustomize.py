@@ -19,25 +19,54 @@ import os
 import sys
 
 _SHIM_DIR = os.path.normcase(os.path.realpath(os.path.dirname(os.path.abspath(__file__))))
+_CHAIN_GUARD_ATTR = "_dsh_windows_acl_sitecustomize_chaining"
+_MISSING = object()
 
 
 def _chain_existing_sitecustomize():
-    """Execute the next sitecustomize.py on sys.path, skipping this shim."""
-    for entry in list(sys.path):
-        if not entry:
-            continue
-        try:
-            candidate_dir = os.path.normcase(os.path.realpath(entry))
-        except OSError:
-            continue
-        if candidate_dir == _SHIM_DIR:
-            continue
-        spec = importlib.machinery.PathFinder.find_spec("sitecustomize", [entry])
-        if spec is None or spec.loader is None:
-            continue
-        module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)
+    """Execute the next sitecustomize.py on sys.path, skipping this shim.
+
+    A process-local guard stops two different installation copies of this shim
+    from chaining into each other forever. While the host module runs it is
+    temporarily registered as sys.modules["sitecustomize"] (some stdlib
+    helpers, e.g. dataclasses/typing, look the module up by that name); the
+    previous entry is restored afterwards. Empty sys.path entries (cwd) are
+    resolved like Python's own import system does.
+    """
+    if getattr(sys, _CHAIN_GUARD_ATTR, False):
         return
+    previous_guard = getattr(sys, _CHAIN_GUARD_ATTR, _MISSING)
+    setattr(sys, _CHAIN_GUARD_ATTR, True)
+    try:
+        for entry in list(sys.path):
+            try:
+                candidate_dir = os.path.normcase(os.path.realpath(entry if entry else os.getcwd()))
+            except OSError:
+                continue
+            if candidate_dir == _SHIM_DIR:
+                continue
+            spec = importlib.machinery.PathFinder.find_spec("sitecustomize", [entry])
+            if spec is None or spec.loader is None:
+                continue
+            module = importlib.util.module_from_spec(spec)
+            previous = sys.modules.get("sitecustomize")
+            sys.modules["sitecustomize"] = module
+            try:
+                spec.loader.exec_module(module)
+            finally:
+                if previous is None:
+                    sys.modules.pop("sitecustomize", None)
+                else:
+                    sys.modules["sitecustomize"] = previous
+            return
+    finally:
+        if previous_guard is _MISSING:
+            try:
+                delattr(sys, _CHAIN_GUARD_ATTR)
+            except AttributeError:
+                pass
+        else:
+            setattr(sys, _CHAIN_GUARD_ATTR, previous_guard)
 
 
 def _install_mkdir_mode_shim():

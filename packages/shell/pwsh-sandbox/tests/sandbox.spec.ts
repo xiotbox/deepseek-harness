@@ -160,6 +160,12 @@ describe('helpers (pure)', () => {
       expect(matchesSignature(0, 'access is denied', ['access is denied'])).toBe(false)
       expect(matchesSignature(null, 'access is denied', ['access is denied'])).toBe(false)
     })
+
+    it('ignores git warning: lines but still matches real fatal/error permission denials', () => {
+      expect(matchesSignature(1, "warning: unable to access 'C:/Users/x/.config/git/ignore': Permission denied", ['permission denied'])).toBe(false)
+      expect(matchesSignature(1, "fatal: unable to create 'C:/repo/.git/index.lock': Permission denied", ['permission denied'])).toBe(true)
+      expect(matchesSignature(1, 'error: cannot create file: Permission denied', ['permission denied'])).toBe(true)
+    })
   })
 })
 

@@ -10,6 +10,7 @@
 import { describe, expect, it } from 'vitest'
 
 import { tempWriteSid, workspaceWriteSid } from '../src/index.ts'
+import { ephemeralWriteSid } from '../src/workspace-sid.ts'
 
 describe('workspaceWriteSid', () => {
   it('derives a stable capability-shaped SID per workspace path', () => {
@@ -39,5 +40,17 @@ describe('tempWriteSid', () => {
 
   it('derives distinct capabilities for distinct private temp paths', () => {
     expect(tempWriteSid('C:\\Temp\\dsh-a')).not.toBe(tempWriteSid('C:\\Temp\\dsh-b'))
+  })
+})
+
+describe('ephemeralWriteSid', () => {
+  it('returns a fresh capability-shaped, domain-separated SID on every call', () => {
+    const first = ephemeralWriteSid()
+    const second = ephemeralWriteSid()
+    expect(first).toMatch(/^S-1-4-\d+-\d+-2$/u)
+    expect(second).toMatch(/^S-1-4-\d+-\d+-2$/u)
+    expect(first).not.toBe(second)
+    expect(first).not.toMatch(/-1$/u)
+    expect(first).not.toBe(workspaceWriteSid('C:\\Users\\agent\\repo'))
   })
 })

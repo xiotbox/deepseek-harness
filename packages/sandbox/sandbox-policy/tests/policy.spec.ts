@@ -4,12 +4,15 @@
  * override kit (fold + write path) every enforcing capability reads.
  */
 
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync } from 'node:fs'
+import { spawnSync } from 'node:child_process'
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve, sep } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
+import type { SandboxPolicy } from '@deepseek-ai/dsh-sandbox'
+import { LocalSandboxProvider } from '@deepseek-ai/dsh-sandbox-local'
 import { SESSION_FORMAT_VERSION, Session, SessionId } from '@deepseek-ai/dsh-session'
 import SandboxPolicyService, { SANDBOX_MODES, setSandboxMode } from '@deepseek-ai/dsh-sandbox-policy'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
@@ -247,5 +250,92 @@ describe('the sandbox/mode session kit', () => {
     const modeEvents = session.snapshotEvents().filter(e => e.type === 'sandbox/mode')
     expect(modeEvents).toHaveLength(1)
     expect(modeEvents[0]?.data).toEqual({ mode: 'danger-full-access' })
+  })
+})
+
+describe('additionalWritableRoots wiring (B2)', () => {
+  const gitAvailable = spawnSync('git', ['--version'], { encoding: 'utf8' }).status === 0
+
+  it('validates non-empty absolute paths, dedupes, and only passes them through under workspace-write', async () => {
+    const ctx = await mounted({ mode: 'workspace-write', workspaceRoot: '/fallback' })
+    expect(ctx.sandboxPolicy.resolve({
+      additionalWritableRoots: ['/extra/a', '/extra/a', '  /extra/b  '],
+    }).additionalWritableRoots).toEqual(['/extra/a', '/extra/b'])
+    expect(ctx.sandboxPolicy.resolve({ mode: 'read-only', additionalWritableRoots: ['/extra/a'] }))
+      .toEqual({ mode: 'read-only', workspaceRoot: '/fallback' })
+    expect(ctx.sandboxPolicy.resolve({ mode: 'danger-full-access', additionalWritableRoots: ['/extra/a'] }))
+      .toEqual({ mode: 'danger-full-access', workspaceRoot: '/fallback' })
+    expect(() => ctx.sandboxPolicy.resolve({ additionalWritableRoots: ['relative/extra'] }))
+      .toThrow(/non-empty absolute paths/u)
+    expect(() => ctx.sandboxPolicy.resolve({ additionalWritableRoots: ['   '] }))
+      .toThrow(/non-empty absolute paths/u)
+    expect(() => ctx.sandboxPolicy.resolve({ additionalWritableRoots: [''] }))
+      .toThrow(/non-empty absolute paths/u)
+  })
+
+  it.skipIf(!gitAvailable)('auto-adds a linked Git worktree gitdir and commondir under workspace-write only', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'dsh-policy-worktree-'))
+    try {
+      const main = join(root, 'main')
+      const worktree = join(root, 'linked')
+      mkdirSync(main)
+      const git = (args: string[]) => spawnSync('git', args, { encoding: 'utf8', timeout: 120_000 })
+      expect(git(['init', '--quiet', main]).status).toBe(0)
+      writeFileSync(join(main, 'a.txt'), 'a')
+      expect(git(['-C', main, 'add', '-A']).status).toBe(0)
+      expect(git(['-C', main, '-c', 'user.name=Policy Test', '-c', 'user.email=policy@example.invalid', 'commit', '--quiet', '-m', 'init']).status).toBe(0)
+      const added = git(['-C', main, 'worktree', 'add', '--quiet', '-b', 'linked-branch', worktree])
+      expect(added.status, added.stderr).toBe(0)
+
+      const ctx = await mounted({ mode: 'workspace-write', workspaceRoot: worktree })
+      const gitDir = realpathSync.native(join(main, '.git', 'worktrees', 'linked'))
+      const commonDir = realpathSync.native(join(main, '.git'))
+      expect(ctx.sandboxPolicy.resolve().additionalWritableRoots).toEqual([gitDir, commonDir])
+      expect(ctx.sandboxPolicy.resolve({ mode: 'read-only' }).additionalWritableRoots).toBeUndefined()
+      expect(ctx.sandboxPolicy.resolve({ additionalWritableRoots: ['/custom', gitDir] }).additionalWritableRoots)
+        .toEqual(['/custom', gitDir, commonDir])
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('does not auto-grant an ancestor directory named by a crafted .git file', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'dsh-policy-worktree-escape-'))
+    try {
+      const workspace = join(root, 'ws')
+      mkdirSync(workspace)
+      writeFileSync(join(workspace, '.git'), `gitdir: ${root}\n`)
+      const ctx = await mounted({ mode: 'workspace-write', workspaceRoot: workspace })
+      expect(ctx.sandboxPolicy.resolve().additionalWritableRoots).toBeUndefined()
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('feeds resolved extra roots into the Windows ACL runner argv through LocalSandboxProvider.confine()', async () => {
+    const ctx = await mounted({ mode: 'workspace-write', workspaceRoot: '/fallback' })
+    await ctx.plugin(LocalSandboxProvider, {})
+    const sandbox = ctx.sandbox as LocalSandboxProvider
+    sandbox.internals = { platform: 'win32', windowsAclRunnerArgs: ['node', 'windows-acl-runner.js'] }
+    const resolved = ctx.sandboxPolicy.resolve({ additionalWritableRoots: ['/extra/a', '/extra/a', '/extra/b'] })
+    if (resolved.mode !== 'workspace-write') throw new Error('expected a workspace-write policy')
+    const policy: SandboxPolicy = { ...resolved, mode: 'workspace-write' }
+    expect(policy.additionalWritableRoots).toEqual(['/extra/a', '/extra/b'])
+    const confined = await sandbox.confine(['true'], policy)
+    expect(confined.argv).toEqual([
+      'node', 'windows-acl-runner.js',
+      '--workspace', '/fallback',
+      '--temp', tmpdir(),
+      '--mode', 'workspace-write',
+      '--extra-writable-root', '/extra/a',
+      '--extra-writable-root', '/extra/b',
+      '--',
+      'true',
+    ])
+    const readOnly = ctx.sandboxPolicy.resolve({ mode: 'read-only', additionalWritableRoots: ['/extra/a'] })
+    if (readOnly.mode !== 'read-only') throw new Error('expected a read-only policy')
+    const readOnlyPolicy: SandboxPolicy = { ...readOnly, mode: 'read-only' }
+    expect(readOnly.additionalWritableRoots).toBeUndefined()
+    expect((await sandbox.confine(['true'], readOnlyPolicy)).argv).not.toContain('--extra-writable-root')
   })
 })

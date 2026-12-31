@@ -52,7 +52,7 @@ import { fileURLToPath } from 'node:url'
 import { win32 } from './ffi.ts'
 import { AclWriteGrant } from './grant.ts'
 import { AclSandbox, assertTempRootOutsideWorkspace } from './index.ts'
-import { tempWriteSid, workspaceWriteSid } from './workspace-sid.ts'
+import { ephemeralWriteSid, tempWriteSid, workspaceWriteSid } from './workspace-sid.ts'
 
 const RUNNER_SIGNATURE = 'windows-acl-run'
 const RUNNER_FAILURE_EXIT = 127
@@ -193,21 +193,11 @@ async function main(): Promise<number> {
         privateTempSid = tempWriteSid(privateTempDir)
       }
     }
-    sandbox = new AclSandbox({
-      writableDirs: parsed.mode === 'workspace-write' ? [parsed.workspace] : [],
-      tempDir: privateTempDir,
-      mode: parsed.mode,
-      ...writeSid === undefined ? {} : { writeSid },
-      ...privateTempSid === undefined ? {} : { tempWriteSid: privateTempSid },
-      manageDacls: !seamManaged,
-    })
-    await sandbox.init()
-    initialized = true
-
+    const grantableExtraRoots: string[] = []
+    let extraWriteSid: string | undefined
     if (parsed.mode === 'workspace-write' && extraWritableRoots.length > 0) {
       const workspaceRoot = realpathSync.native(parsed.workspace)
       const tempRoot = privateTempDir === null ? undefined : realpathSync.native(privateTempDir)
-      const grantable: string[] = []
       for (const root of extraWritableRoots) {
         // A root inside a directory this invocation already writes needs no
         // separate grant; revoking it on exit could strip the inherited grant.
@@ -217,14 +207,31 @@ async function main(): Promise<number> {
         if (containsPath(root, workspaceRoot) || (tempRoot !== undefined && containsPath(root, tempRoot))) {
           fail(`--extra-writable-root must not contain the workspace or private temp directory: ${root}`)
         }
-        grantable.push(root)
+        grantableExtraRoots.push(root)
       }
-      if (grantable.length > 0) {
-        if (writeSid === undefined) fail('--extra-writable-root requires workspace-write')
-        const grant = AclWriteGrant.create(writeSid)
-        extraGrant = grant
-        for (const root of grantable) grant.add(root)
-      }
+      // Extra roots never reuse the persistent workspace write SID: each
+      // invocation gets a fresh random capability SID that only this child's
+      // restricted token carries, so a sibling session cannot use the grant
+      // and crash residue is inert for every future token.
+      if (grantableExtraRoots.length > 0) extraWriteSid = ephemeralWriteSid()
+    }
+
+    sandbox = new AclSandbox({
+      writableDirs: parsed.mode === 'workspace-write' ? [parsed.workspace] : [],
+      tempDir: privateTempDir,
+      mode: parsed.mode,
+      ...writeSid === undefined ? {} : { writeSid },
+      ...privateTempSid === undefined ? {} : { tempWriteSid: privateTempSid },
+      ...extraWriteSid === undefined ? {} : { additionalWriteSids: [extraWriteSid] },
+      manageDacls: !seamManaged,
+    })
+    await sandbox.init()
+    initialized = true
+
+    if (extraWriteSid !== undefined) {
+      const grant = AclWriteGrant.create(extraWriteSid)
+      extraGrant = grant
+      for (const root of grantableExtraRoots) grant.addReversible(root)
     }
 
     if (privateTempDir !== null) {

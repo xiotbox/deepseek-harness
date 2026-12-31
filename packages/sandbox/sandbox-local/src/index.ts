@@ -210,11 +210,12 @@ const DENIAL_SIGNATURES = {
   seatbelt: ['operation not permitted'],
   // pwsh/.NET: "Access to the path '...' is denied."; cmd: "Access is denied.";
   // Node: "EACCES: permission denied" / "EPERM: operation not permitted".
-  // The Node error-code prefix is required: a bare "Permission denied" also
-  // appears in benign warnings such as git's `warning: unable to access
-  // '.../.config/git/ignore': Permission denied`, which must not turn an
-  // unrelated non-zero exit into a reported sandbox denial.
-  'windows-acl': ['access is denied', 'access to the path', 'eacces: permission denied', 'eperm: operation not permitted'],
+  // Git/MSYS: "fatal: unable to create '...': Permission denied".
+  // matchesSignature ignores advisory `warning:` lines, so the bare phrases are
+  // safe: git's benign `warning: unable to access '.../.config/git/ignore':
+  // Permission denied` does not classify an unrelated non-zero exit as a
+  // sandbox denial, while fatal/error denial lines still match.
+  'windows-acl': ['access is denied', 'access to the path', 'permission denied', 'operation not permitted'],
   runnerCommand: ['read-only file system', 'permission denied'],
 } as const satisfies Record<SelectedRunner['runner'] | 'runnerCommand', readonly string[]>
 

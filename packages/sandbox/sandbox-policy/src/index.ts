@@ -20,7 +20,8 @@
  * @module @deepseek-ai/dsh-sandbox-policy
  */
 
-import { isAbsolute } from 'node:path'
+import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs'
+import { isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { Context, Service } from '@deepseek-ai/cordis'
 import { z as zod } from 'zod'
 import z from '@deepseek-ai/schemastery'
@@ -36,6 +37,99 @@ export { SANDBOX_MODES, setSandboxMode } from './session-mode.ts'
 function resolveWorkspaceRoot(path: string): string {
   if (!isAbsolute(path)) throw new Error('sandbox-policy: workspace root must be an absolute execution-world path')
   return path
+}
+
+/** Whether `root` is equal to or contains `candidate` (canonical absolute paths). */
+function containsDirectory(root: string, candidate: string): boolean {
+  const relation = relative(root, candidate)
+  return relation === '' || (!isAbsolute(relation) && relation !== '..' && !relation.startsWith(`..${sep}`))
+}
+
+/** Validate (non-empty absolute path) and dedupe caller-requested extra writable roots. */
+function normalizeAdditionalWritableRoots(values: readonly string[] | undefined): string[] {
+  if (values === undefined) return []
+  const seen = new Set<string>()
+  const roots: string[] = []
+  for (const raw of values) {
+    const value = raw.trim()
+    if (value.length === 0 || !isAbsolute(value)) {
+      throw new Error('sandbox-policy: additionalWritableRoots entries must be non-empty absolute paths')
+    }
+    if (seen.has(value)) continue
+    seen.add(value)
+    roots.push(value)
+  }
+  return roots
+}
+
+/**
+ * Derive the writable roots a linked Git worktree needs beyond its own
+ * workspace root: the worktree's `gitdir` (`.git/worktrees/<name>`) and the
+ * repository's shared common dir (`.git`). Reads only the local `.git` file
+ * and the worktree metadata; every resolved path is a canonical existing
+ * directory and must not equal or contain the workspace (ancestor grants are
+ * rejected, so a crafted `.git` file cannot widen the policy to a parent
+ * directory). The worktree metadata must carry the usual `commondir` and
+ * `gitdir` back-reference, which ties the grant to this workspace.
+ * @param workspaceRoot - the resolved workspace root.
+ * @returns the validated canonical directories, or an empty list when the
+ *   workspace is not a linked Git worktree or its metadata is invalid.
+ */
+function gitWorktreeWritableRoots(workspaceRoot: string): string[] {
+  let workspaceCanonical: string
+  try {
+    workspaceCanonical = realpathSync.native(workspaceRoot)
+  } catch {
+    return []
+  }
+  const dotGit = join(workspaceRoot, '.git')
+  let dotGitStat
+  try {
+    dotGitStat = statSync(dotGit)
+  } catch {
+    return []
+  }
+  if (!dotGitStat.isFile()) return []
+  let content: string
+  try {
+    content = readFileSync(dotGit, 'utf8')
+  } catch {
+    return []
+  }
+  const match = /^gitdir:\s*(.+?)\s*$/mu.exec(content)
+  if (match === null) return []
+  const declaredRaw = match[1]
+  if (declaredRaw === undefined) return []
+  const declared = declaredRaw.trim()
+  if (declared.length === 0) return []
+  let gitDir: string
+  try {
+    gitDir = realpathSync.native(isAbsolute(declared) ? declared : resolve(workspaceRoot, declared))
+    if (!statSync(gitDir).isDirectory() || !existsSync(join(gitDir, 'HEAD'))) return []
+  } catch {
+    return []
+  }
+  // Never auto-grant the workspace or one of its ancestors (a crafted `.git`
+  // file pointing at `C:\` or the repo parent must not widen the policy).
+  if (containsDirectory(gitDir, workspaceCanonical)) return []
+  // A linked worktree metadata dir carries commondir + a gitdir backlink to
+  // this workspace's `.git` file; a plain `.git` directory or an arbitrary
+  // directory does not qualify.
+  let commonDir: string
+  try {
+    const commonRef = readFileSync(join(gitDir, 'commondir'), 'utf8').trim()
+    if (commonRef.length === 0) return []
+    commonDir = realpathSync.native(isAbsolute(commonRef) ? commonRef : resolve(gitDir, commonRef))
+    if (!statSync(commonDir).isDirectory() || !existsSync(join(commonDir, 'objects'))) return []
+    const backlink = readFileSync(join(gitDir, 'gitdir'), 'utf8').trim()
+    if (backlink.length === 0) return []
+    const backlinkPath = realpathSync.native(isAbsolute(backlink) ? backlink : resolve(gitDir, backlink))
+    if (realpathSync.native(dotGit) !== backlinkPath) return []
+  } catch {
+    return []
+  }
+  if (containsDirectory(commonDir, workspaceCanonical)) return []
+  return [...new Set([gitDir, commonDir])]
 }
 
 /** Render the policy without claiming which capabilities are mounted. */
@@ -84,6 +178,16 @@ export interface SandboxPolicyRequest {
   session?: Session
   /** Explicit approved mode override, which outranks session policy. */
   mode?: SandboxMode
+  /**
+   * Trusted extra directories the caller wants `workspace-write` to include.
+   * Every entry is validated as a non-empty absolute path and deduplicated;
+   * the list is passed through only under `workspace-write` (read-only and
+   * danger-full-access grant nothing). A linked Git worktree at the workspace
+   * root also contributes its gitdir and commondir under workspace-write.
+   * Only the Windows ACL runner consumes the resolved field today; other
+   * backends ignore it and grant nothing extra.
+   */
+  additionalWritableRoots?: readonly string[]
 }
 
 /** The sandbox-mode projection's state schema (state equals the public shape). */
@@ -157,16 +261,27 @@ export class SandboxPolicyService extends Service {
    * mode outranks the session's last `sandbox/mode` event, which outranks the
    * deployment default. A session cwd is its workspace-write boundary; the
    * configured root is the fallback for agentless calls and sessions without a
-   * cwd.
-   * @param request - optional session and approved mode override.
-   * @returns the fully resolved per-call mode and absolute workspace root.
+   * cwd. Under `workspace-write`, the caller's validated extra writable roots
+   * are merged with the gitdir/commondir of a linked Git worktree at the
+   * workspace root, so Git worktree operations work without escalation; the
+   * merged list is deduplicated. Read-only and danger-full-access requests
+   * validate but never carry the list.
+   * @param request - optional session, approved mode override, and requested extra writable roots.
+   * @returns the fully resolved per-call mode, absolute workspace root, and workspace-write extra roots.
    */
   resolve(request: SandboxPolicyRequest = {}): SandboxExecutionPolicy {
     const { session } = request
+    const mode = request.mode ?? (session === undefined ? undefined : this.overrideOf(session)) ?? this.defaultMode
+    const workspaceRoot = resolveWorkspaceRoot(session?.header.cwd ?? this.workspaceRoot)
+    const requested = normalizeAdditionalWritableRoots(request.additionalWritableRoots)
+    const additionalWritableRoots = mode === 'workspace-write'
+      ? [...new Set([...requested, ...gitWorktreeWritableRoots(workspaceRoot)])]
+      : []
     return {
-      mode: request.mode ?? (session === undefined ? undefined : this.overrideOf(session)) ?? this.defaultMode,
-      workspaceRoot: resolveWorkspaceRoot(session?.header.cwd ?? this.workspaceRoot),
+      mode,
+      workspaceRoot,
       ...session === undefined ? {} : { sessionId: session.id },
+      ...additionalWritableRoots.length === 0 ? {} : { additionalWritableRoots },
     }
   }
 

@@ -24,7 +24,7 @@
  * @module @deepseek-ai/dsh-sandbox-windows-acl/workspace-sid
  */
 
-import { createHash } from 'node:crypto'
+import { createHash, randomBytes } from 'node:crypto'
 
 /**
  * Derive the workspace's write SID (`S-1-4-x-y`; subauthorities 30-bit,
@@ -51,4 +51,19 @@ export function tempWriteSid(tempDir: string): string {
   const first = (digest.readUInt32LE(0) % (2 ** 30 - 1)) + 1
   const second = (digest.readUInt32LE(4) % (2 ** 30 - 1)) + 1
   return `S-1-4-${first}-${second}-1`
+}
+
+/**
+ * Derive one invocation's ephemeral extra-root capability SID
+ * (`S-1-4-x-y-2`). The third subauthority domain-separates it from the
+ * deterministic workspace (`x-y`) and temp (`x-y-1`) identities, and the
+ * random subauthorities make a grant residue inert after this process dies:
+ * no later token carries the SID.
+ * @returns the SDDL string form (fresh on every call).
+ */
+export function ephemeralWriteSid(): string {
+  const bytes = randomBytes(8)
+  const first = (bytes.readUInt32LE(0) % (2 ** 30 - 1)) + 1
+  const second = (bytes.readUInt32LE(4) % (2 ** 30 - 1)) + 1
+  return `S-1-4-${first}-${second}-2`
 }
