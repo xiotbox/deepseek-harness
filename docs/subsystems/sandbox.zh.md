@@ -61,6 +61,13 @@ interface SandboxExecutionPolicy {
    * for agentless calls, which fall back to per-call backend state.
    */
   sessionId?: SessionId
+  /**
+   * Additional absolute directories a `workspace-write` execution may write
+   * under. The Windows ACL runner grants each directory the workspace write
+   * SID together with its Low integrity label and Everyone delete-child deny
+   * for the duration of one invocation; `read-only` consumes none.
+   */
+  additionalWritableRoots?: readonly string[]
 }
 ```
 

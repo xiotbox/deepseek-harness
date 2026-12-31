@@ -309,6 +309,56 @@ describe('windows-acl write grants (LocalSandboxProvider)', () => {
     }
   })
 
+  it('forwards additionalWritableRoots as repeatable --extra-writable-root only under workspace-write', async () => {
+    try {
+      const { sandbox, fiber } = await setup()
+      const ws = workspaceRoot()
+      const extraA = workspaceRoot()
+      const extraB = workspaceRoot()
+      scratch.push(ws, extraA, extraB)
+      const optional: SandboxPolicy = {
+        mode: 'workspace-write', workspaceRoot: ws, sessionId: SessionId('extras'), additionalWritableRoots: [extraA, extraB],
+      }
+      const confined = await sandbox.confine(['true'], optional)
+      const tempDir = flag(confined.argv, '--temp')
+      expect(confined.argv).toEqual([
+        'node', 'windows-acl-runner.js',
+        '--workspace', ws,
+        '--temp', tempDir,
+        '--mode', 'workspace-write',
+        '--extra-writable-root', extraA,
+        '--extra-writable-root', extraB,
+        '--write-sid', WORKSPACE_SID,
+        '--temp-write-sid', `TEMP:${tempDir}`,
+        '--',
+        'true',
+      ])
+
+      const readOnly = await sandbox.confine(['true'], {
+        mode: 'read-only', workspaceRoot: ws, sessionId: SessionId('extras'), additionalWritableRoots: [extraA],
+      })
+      expect(readOnly.argv).not.toContain('--extra-writable-root')
+      expect(readOnly.argv.join(' ')).not.toContain(extraA)
+
+      const agentless = await sandbox.confine(['true'], {
+        mode: 'workspace-write', workspaceRoot: ws, additionalWritableRoots: [extraA],
+      })
+      expect(agentless.argv).toEqual([
+        'node', 'windows-acl-runner.js',
+        '--workspace', ws,
+        '--temp', tmpdir(),
+        '--mode', 'workspace-write',
+        '--extra-writable-root', extraA,
+        '--',
+        'true',
+      ])
+
+      await fiber.dispose()
+    } finally {
+      cleanup()
+    }
+  })
+
   it('agentless calls pass a temp root and no capabilities; the runner owns the private child lifecycle', async () => {
     try {
       const { sandbox, fiber } = await setup()

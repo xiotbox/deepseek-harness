@@ -6,7 +6,7 @@
  */
 
 import { spawnSync } from 'node:child_process'
-import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -25,10 +25,11 @@ function pwshAvailable(): boolean {
   return spawnSync(resolvePwshPath(), ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', '$true'], { encoding: 'utf8' }).status === 0
 }
 
-function runRunner(args: string[], timeoutMs = 30_000) {
+function runRunner(args: string[], timeoutMs = 30_000, env?: NodeJS.ProcessEnv) {
   return spawnSync(process.execPath, ['--import', 'tsx/esm', runnerEntry, ...args], {
     timeout: timeoutMs,
     encoding: 'utf8',
+    ...env === undefined ? {} : { env },
   })
 }
 
@@ -661,4 +662,159 @@ TryOpen 'DIRECTORY' '${child}'
       expect(result.stderr).toContain('windows-acl-run: ')
     }
   }, 15_000)
+
+  it('--extra-writable-root grants R/W for one invocation, denies outside write/delete and traversal, then revokes on exit', () => {
+    const extra = join(scratchRoot, 'extra-root')
+    const extraNested = join(extra, 'nested')
+    const outside = join(scratchRoot, 'extra-outside')
+    mkdirSync(extra)
+    mkdirSync(extraNested)
+    mkdirSync(outside)
+    writeFileSync(join(extra, 'delete-me.txt'), 'remove me')
+    writeFileSync(join(outside, 'victim.txt'), 'keep')
+    const traversal = `${extraNested}\\..\\..\\extra-outside\\traversal.txt`
+    const probe = [
+      "const fs=require('node:fs');",
+      "const ok=(name,fn)=>{try{fn();console.log(name+': OK')}catch(e){console.log(name+': DENIED '+e.code)}};",
+      "ok('EXTRA-WRITE',()=>fs.writeFileSync(process.argv[1],'ok'));",
+      "ok('EXTRA-MKDIR',()=>fs.mkdirSync(process.argv[2]));",
+      "ok('EXTRA-DELETE',()=>fs.unlinkSync(process.argv[3]));",
+      "ok('OUTSIDE-WRITE',()=>fs.writeFileSync(process.argv[4],'x'));",
+      "ok('OUTSIDE-DELETE',()=>fs.unlinkSync(process.argv[5]));",
+      "ok('TRAVERSAL-WRITE',()=>fs.writeFileSync(process.argv[6],'x'));",
+    ].join('')
+    const result = runRunner([
+      '--workspace', writableDir, '--temp', isolatedTemp, '--mode', 'workspace-write',
+      '--extra-writable-root', extra,
+      '--', process.execPath, '-e', probe,
+      join(extra, 'written.txt'), join(extraNested, 'created'), join(extra, 'delete-me.txt'),
+      join(outside, 'new-outside.txt'), join(outside, 'victim.txt'), traversal,
+    ])
+    expect(result.status, `stderr: ${result.stderr}`).toBe(0)
+    expect(result.stdout).toContain('EXTRA-WRITE: OK')
+    expect(result.stdout).toContain('EXTRA-MKDIR: OK')
+    expect(result.stdout).toContain('EXTRA-DELETE: OK')
+    expect(result.stdout).toContain('OUTSIDE-WRITE: DENIED')
+    expect(result.stdout).toContain('OUTSIDE-DELETE: DENIED')
+    expect(result.stdout).toContain('TRAVERSAL-WRITE: DENIED')
+    expect(existsSync(join(extra, 'written.txt'))).toBe(true)
+    expect(existsSync(join(extraNested, 'created'))).toBe(true)
+    expect(existsSync(join(extra, 'delete-me.txt'))).toBe(false)
+    expect(existsSync(join(outside, 'new-outside.txt'))).toBe(false)
+    expect(existsSync(join(outside, 'victim.txt'))).toBe(true)
+    expect(existsSync(join(outside, 'traversal.txt'))).toBe(false)
+
+    // The extra grant is revoked when the first invocation exits: the same
+    // workspace token cannot write the former extra root any more.
+    const after = runRunner([
+      '--workspace', writableDir, '--temp', isolatedTemp, '--mode', 'workspace-write',
+      '--', process.execPath, '-e',
+      "const fs=require('node:fs');try{fs.writeFileSync(process.argv[1],'x');console.log('AFTER-EXIT-WRITE: OK (LEAK)')}catch{console.log('AFTER-EXIT-WRITE: DENIED')}",
+      join(extra, 'after-exit.txt'),
+    ])
+    expect(after.status, `stderr: ${after.stderr}`).toBe(0)
+    expect(after.stdout).toContain('AFTER-EXIT-WRITE: DENIED')
+    expect(existsSync(join(extra, 'after-exit.txt'))).toBe(false)
+  }, 60_000)
+
+  it('NTFS junctions inside the workspace or extra root do not escape to an outside directory', () => {
+    const junctionWorkspace = join(scratchRoot, 'junction-workspace')
+    const junctionExtra = join(scratchRoot, 'junction-extra')
+    const junctionOutside = join(scratchRoot, 'junction-outside')
+    mkdirSync(junctionWorkspace)
+    mkdirSync(junctionExtra)
+    mkdirSync(junctionOutside)
+    writeFileSync(join(junctionOutside, 'target.txt'), 'keep')
+    const workspaceLink = join(junctionWorkspace, 'escape')
+    const extraLink = join(junctionExtra, 'escape')
+    symlinkSync(junctionOutside, workspaceLink, 'junction')
+    symlinkSync(junctionOutside, extraLink, 'junction')
+    try {
+      const probe = [
+        "const fs=require('node:fs');",
+        "const ok=(name,fn)=>{try{fn();console.log(name+': OK')}catch(e){console.log(name+': DENIED '+e.code)}};",
+        "ok('WORKSPACE-JUNCTION-WRITE',()=>fs.writeFileSync(process.argv[1],'x'));",
+        "ok('EXTRA-JUNCTION-WRITE',()=>fs.writeFileSync(process.argv[2],'x'));",
+        "ok('JUNCTION-DELETE',()=>fs.unlinkSync(process.argv[3]));",
+      ].join('')
+      const result = runRunner([
+        '--workspace', junctionWorkspace, '--temp', isolatedTemp, '--mode', 'workspace-write',
+        '--extra-writable-root', junctionExtra,
+        '--', process.execPath, '-e', probe,
+        join(workspaceLink, 'via-workspace.txt'), join(extraLink, 'via-extra.txt'), join(extraLink, 'target.txt'),
+      ])
+      expect(result.status, `stderr: ${result.stderr}`).toBe(0)
+      expect(result.stdout).toContain('WORKSPACE-JUNCTION-WRITE: DENIED')
+      expect(result.stdout).toContain('EXTRA-JUNCTION-WRITE: DENIED')
+      expect(result.stdout).toContain('JUNCTION-DELETE: DENIED')
+      expect(existsSync(join(junctionOutside, 'via-workspace.txt'))).toBe(false)
+      expect(existsSync(join(junctionOutside, 'via-extra.txt'))).toBe(false)
+      expect(existsSync(join(junctionOutside, 'target.txt'))).toBe(true)
+    } finally {
+      unlinkSync(workspaceLink)
+      unlinkSync(extraLink)
+    }
+  }, 60_000)
+
+  it('workspace-write defaults unset toolchain caches into the private temp, keeps explicit values, and exposes the Python shim', () => {
+    const cacheEnv = [
+      ['npm_config_cache', 'npm'],
+      ['PIP_CACHE_DIR', 'pip'],
+      ['UV_CACHE_DIR', 'uv'],
+      ['PYTEST_DEBUG_TEMPROOT', 'pytest'],
+      ['XDG_CACHE_HOME', 'xdg'],
+    ] as const
+    const names = cacheEnv.map(([name]) => name)
+    const env: NodeJS.ProcessEnv = Object.fromEntries(Object.entries(process.env).filter(
+      ([key]) => !names.some(name => name.toLowerCase() === key.toLowerCase()),
+    ))
+    const inheritedPythonPath = join(scratchRoot, 'existing-python-path')
+    env.PYTHONPATH = inheritedPythonPath
+    const probe = [
+      "const fs=require('node:fs');",
+      "for (const name of [...process.argv.slice(1), 'TEMP', 'DSH_WINDOWS_ACL_SANDBOX', 'PYTHONPATH']) console.log(name + '=' + (process.env[name] === undefined ? '<unset>' : process.env[name]));",
+      "for (const name of process.argv.slice(1)) console.log('DIR:' + name + '=' + (process.env[name] !== undefined && fs.existsSync(process.env[name]) ? 'yes' : 'no'));",
+    ].join('')
+    const valuesOf = (stdout: string) => new Map(stdout.split(/\r?\n/).filter(line => line.includes('=')).map((line) => {
+      const split = line.indexOf('=')
+      return [line.slice(0, split), line.slice(split + 1)] as const
+    }))
+    const result = runRunner([
+      '--workspace', writableDir, '--temp', isolatedTemp, '--mode', 'workspace-write',
+      '--', process.execPath, '-e', probe, ...names,
+    ], 30_000, env)
+    expect(result.status, `stderr: ${result.stderr}`).toBe(0)
+    const values = valuesOf(result.stdout)
+    const temp = values.get('TEMP')
+    expect(temp).toBeDefined()
+    for (const [name, leaf] of cacheEnv) {
+      expect(values.get(name)).toBe(`${temp}\\cache\\${leaf}`)
+      expect(values.get(`DIR:${name}`)).toBe('yes')
+    }
+    expect(values.get('DSH_WINDOWS_ACL_SANDBOX')).toBe('1')
+    const shimDir = fileURLToPath(new URL('../src/python', import.meta.url))
+    expect(values.get('PYTHONPATH')).toBe(`${shimDir};${inheritedPythonPath}`)
+
+    const customCache = join(scratchRoot, 'custom-npm-cache')
+    mkdirSync(customCache)
+    const explicit = runRunner([
+      '--workspace', writableDir, '--temp', isolatedTemp, '--mode', 'workspace-write',
+      '--', process.execPath, '-e', 'console.log(process.env.npm_config_cache)',
+    ], 30_000, { ...env, npm_config_cache: customCache })
+    expect(explicit.status, `stderr: ${explicit.stderr}`).toBe(0)
+    expect(explicit.stdout.trim().split(/\r?\n/).at(-1)).toBe(customCache)
+
+    const readOnlyEnv: NodeJS.ProcessEnv = { ...env }
+    delete readOnlyEnv.PYTHONPATH
+    delete readOnlyEnv.DSH_WINDOWS_ACL_SANDBOX
+    const readOnly = runRunner([
+      '--workspace', writableDir, '--temp', isolatedTemp, '--mode', 'read-only',
+      '--', process.execPath, '-e', probe, ...names,
+    ], 30_000, readOnlyEnv)
+    expect(readOnly.status, `stderr: ${readOnly.stderr}`).toBe(0)
+    const readOnlyValues = valuesOf(readOnly.stdout)
+    expect(readOnlyValues.get('DSH_WINDOWS_ACL_SANDBOX')).toBe('<unset>')
+    expect(readOnlyValues.get('PYTHONPATH')).toBe('<unset>')
+    for (const [name] of cacheEnv) expect(readOnlyValues.get(name)).toBe('<unset>')
+  }, 90_000)
 })
