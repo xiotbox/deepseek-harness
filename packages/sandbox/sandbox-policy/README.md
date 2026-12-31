@@ -55,7 +55,7 @@ A session's mode can be switched at runtime through a UI policy control or an ex
 
 ### Additional writable roots
 
-`resolve({ additionalWritableRoots })` accepts trusted extra directories for `workspace-write`: every entry must be a non-empty absolute path and duplicates are removed; the resolved list is carried on the policy only under `workspace-write` and is dropped for `read-only` and `danger-full-access`. When the workspace root is a linked Git worktree (its `.git` is a file naming a `gitdir`), the resolver also adds the worktree's real gitdir and its `commondir` (both verified existing directories and rejected when they would include the workspace or an ancestor), so `git status`/`commit` work without escalation. Only the Windows ACL runner consumes the resolved list today; other backends ignore it fail-closed.
+`resolve({ additionalWritableRoots })` accepts trusted extra directories for `workspace-write`: every entry must be a non-empty absolute path and duplicates are removed; the resolved list is carried on the policy only under `workspace-write` and is dropped for `read-only` and `danger-full-access`. When the workspace root is a linked Git worktree (its `.git` must be a regular, non-symlink file naming a `gitdir`, and the gitdir's `commondir`/`gitdir` metadata files must also be regular non-symlink files), the resolver also adds the worktree's real gitdir and its `commondir` (both verified existing directories and rejected when they would include the workspace or an ancestor), so `git status`/`commit` work without escalation. Only the Windows ACL runner consumes the resolved list today; other backends ignore it fail-closed.
 
 ### Failures and recovery
 

@@ -55,7 +55,7 @@ kind: "package-reference"
 
 ### 额外可写根目录
 
-`resolve({ additionalWritableRoots })` 接受供 `workspace-write` 使用的受信任额外目录：每一项都必须是非空的绝对路径，重复项会被去除；解析结果仅在 `workspace-write` 下携带在策略上，`read-only` 与 `danger-full-access` 会丢弃它。当工作区根目录是链接的 Git worktree（其 `.git` 是指向 `gitdir` 的普通文件）时，解析器还会加入该 worktree 的真实 gitdir 及其 `commondir`（二者都校验为已存在的目录，且若会包含工作区或其祖先目录则被拒绝），使 `git status`/`commit` 无需提权即可工作。目前只有 Windows ACL runner 消费该解析列表；其他后端以 fail-closed 方式忽略它。
+`resolve({ additionalWritableRoots })` 接受供 `workspace-write` 使用的受信任额外目录：每一项都必须是非空的绝对路径，重复项会被去除；解析结果仅在 `workspace-write` 下携带在策略上，`read-only` 与 `danger-full-access` 会丢弃它。当工作区根目录是链接的 Git worktree（其 `.git` 必须是普通的非符号链接文件并指向 `gitdir`，且 gitdir 内的 `commondir`/`gitdir` 元数据文件同样必须是普通的非符号链接文件）时，解析器还会加入该 worktree 的真实 gitdir 及其 `commondir`（二者都校验为已存在的目录，且若会包含工作区或其祖先目录则被拒绝），使 `git status`/`commit` 无需提权即可工作。目前只有 Windows ACL runner 消费该解析列表；其他后端以 fail-closed 方式忽略它。
 
 ### 失败与恢复
 

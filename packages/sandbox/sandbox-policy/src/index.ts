@@ -20,7 +20,7 @@
  * @module @deepseek-ai/dsh-sandbox-policy
  */
 
-import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs'
+import { existsSync, lstatSync, readFileSync, realpathSync, statSync } from 'node:fs'
 import { isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { Context, Service } from '@deepseek-ai/cordis'
 import { z as zod } from 'zod'
@@ -37,6 +37,11 @@ export { SANDBOX_MODES, setSandboxMode } from './session-mode.ts'
 function resolveWorkspaceRoot(path: string): string {
   if (!isAbsolute(path)) throw new Error('sandbox-policy: workspace root must be an absolute execution-world path')
   return path
+}
+
+/** Case-insensitive path equality on Windows, exact elsewhere. */
+function pathsEqual(left: string, right: string): boolean {
+  return process.platform === 'win32' ? left.toLowerCase() === right.toLowerCase() : left === right
 }
 
 /** Whether `root` is equal to or contains `candidate` (canonical absolute paths). */
@@ -69,8 +74,11 @@ function normalizeAdditionalWritableRoots(values: readonly string[] | undefined)
  * and the worktree metadata; every resolved path is a canonical existing
  * directory and must not equal or contain the workspace (ancestor grants are
  * rejected, so a crafted `.git` file cannot widen the policy to a parent
- * directory). The worktree metadata must carry the usual `commondir` and
- * `gitdir` back-reference, which ties the grant to this workspace.
+ * directory). A `.git` symbolic link/reparse point or any non-regular `.git`,
+ * and symlinked `commondir`/`gitdir` metadata files, are rejected; the canonical
+ * `.git` path must equal `<workspace>/.git`. The worktree metadata must carry
+ * the usual `commondir` and `gitdir` back-reference, which ties the grant to
+ * this workspace.
  * @param workspaceRoot - the resolved workspace root.
  * @returns the validated canonical directories, or an empty list when the
  *   workspace is not a linked Git worktree or its metadata is invalid.
@@ -85,11 +93,21 @@ function gitWorktreeWritableRoots(workspaceRoot: string): string[] {
   const dotGit = join(workspaceRoot, '.git')
   let dotGitStat
   try {
-    dotGitStat = statSync(dotGit)
+    // lstat: a symlinked `.git` follows to another repository's gitfile and
+    // would borrow its valid backlink. Only a real regular file in this
+    // workspace qualifies.
+    dotGitStat = lstatSync(dotGit)
   } catch {
     return []
   }
-  if (!dotGitStat.isFile()) return []
+  if (dotGitStat.isSymbolicLink() || !dotGitStat.isFile()) return []
+  let dotGitCanonical: string
+  try {
+    dotGitCanonical = realpathSync.native(dotGit)
+  } catch {
+    return []
+  }
+  if (!pathsEqual(dotGitCanonical, join(workspaceCanonical, '.git'))) return []
   let content: string
   try {
     content = readFileSync(dotGit, 'utf8')
@@ -117,14 +135,20 @@ function gitWorktreeWritableRoots(workspaceRoot: string): string[] {
   // directory does not qualify.
   let commonDir: string
   try {
-    const commonRef = readFileSync(join(gitDir, 'commondir'), 'utf8').trim()
+    const commonDirFile = join(gitDir, 'commondir')
+    const commonDirStat = lstatSync(commonDirFile)
+    if (commonDirStat.isSymbolicLink() || !commonDirStat.isFile()) return []
+    const commonRef = readFileSync(commonDirFile, 'utf8').trim()
     if (commonRef.length === 0) return []
     commonDir = realpathSync.native(isAbsolute(commonRef) ? commonRef : resolve(gitDir, commonRef))
     if (!statSync(commonDir).isDirectory() || !existsSync(join(commonDir, 'objects'))) return []
-    const backlink = readFileSync(join(gitDir, 'gitdir'), 'utf8').trim()
+    const backlinkFile = join(gitDir, 'gitdir')
+    const backlinkStat = lstatSync(backlinkFile)
+    if (backlinkStat.isSymbolicLink() || !backlinkStat.isFile()) return []
+    const backlink = readFileSync(backlinkFile, 'utf8').trim()
     if (backlink.length === 0) return []
     const backlinkPath = realpathSync.native(isAbsolute(backlink) ? backlink : resolve(gitDir, backlink))
-    if (realpathSync.native(dotGit) !== backlinkPath) return []
+    if (!pathsEqual(dotGitCanonical, backlinkPath)) return []
   } catch {
     return []
   }

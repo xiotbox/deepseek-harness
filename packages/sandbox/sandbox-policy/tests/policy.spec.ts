@@ -5,7 +5,7 @@
  */
 
 import { spawnSync } from 'node:child_process'
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve, sep } from 'node:path'
 import { describe, expect, it } from 'vitest'
@@ -337,5 +337,99 @@ describe('additionalWritableRoots wiring (B2)', () => {
     const readOnlyPolicy: SandboxPolicy = { ...readOnly, mode: 'read-only' }
     expect(readOnly.additionalWritableRoots).toBeUndefined()
     expect((await sandbox.confine(['true'], readOnlyPolicy)).argv).not.toContain('--extra-writable-root')
+  })
+})
+
+describe('git worktree root derivation rejects symlinked metadata (R3 B2)', () => {
+  const gitAvailable = spawnSync('git', ['--version'], { encoding: 'utf8' }).status === 0
+
+  async function createLinkedWorktree(root: string): Promise<{ main: string; linked: string }> {
+    const main = join(root, 'main')
+    const linked = join(root, 'linked')
+    mkdirSync(main)
+    const git = (args: string[]) => spawnSync('git', args, { encoding: 'utf8', timeout: 120_000 })
+    expect(git(['init', '--quiet', main]).status).toBe(0)
+    writeFileSync(join(main, 'a.txt'), 'a')
+    expect(git(['-C', main, 'add', '-A']).status).toBe(0)
+    expect(git(['-C', main, '-c', 'user.name=Policy Test', '-c', 'user.email=policy@example.invalid', 'commit', '--quiet', '-m', 'init']).status).toBe(0)
+    const added = git(['-C', main, 'worktree', 'add', '--quiet', '-b', 'linked-branch', linked])
+    expect(added.status, added.stderr).toBe(0)
+    return { main, linked }
+  }
+
+  it.skipIf(!gitAvailable)('rejects a .git symlink/reparse point that borrows another worktree gitfile', async (ctx) => {
+    const root = mkdtempSync(join(tmpdir(), 'dsh-policy-gitlink-'))
+    try {
+      const { linked } = await createLinkedWorktree(root)
+      const evil = join(root, 'evil-workspace')
+      mkdirSync(evil)
+      let kind = ''
+      try {
+        symlinkSync(join(linked, '.git'), join(evil, '.git'), 'file')
+        kind = 'file'
+      } catch {
+        // Windows without SeCreateSymbolicLinkPrivilege: still cover a reparse point via junction.
+      }
+      if (kind === '') {
+        try {
+          symlinkSync(linked, join(evil, '.git'), 'junction')
+          kind = 'junction'
+        } catch {
+          // No reparse point can be created on this host.
+        }
+      }
+      if (kind === '') { ctx.skip(); return }
+      const ctx2 = await mounted({ mode: 'workspace-write', workspaceRoot: evil })
+      expect(ctx2.sandboxPolicy.resolve().additionalWritableRoots).toBeUndefined()
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it.skipIf(!gitAvailable)('rejects symlinked commondir and gitdir metadata files inside a worktree gitdir', async (ctx) => {
+    const root = mkdtempSync(join(tmpdir(), 'dsh-policy-gitmeta-'))
+    try {
+      const { main } = await createLinkedWorktree(root)
+      const realGitDir = join(main, '.git', 'worktrees', 'linked')
+      const originalHead = readFileSync(join(realGitDir, 'HEAD'))
+      const originalCommon = readFileSync(join(realGitDir, 'commondir'))
+
+      // Probe whether file symlinks are permitted on this host.
+      const probe = join(root, 'symlink-probe')
+      writeFileSync(probe, 'x')
+      const probeLink = join(root, 'symlink-probe-link')
+      let canSymlink = true
+      try { symlinkSync(probe, probeLink, 'file') } catch { canSymlink = false }
+      if (!canSymlink) { ctx.skip(); return }
+
+      // commondir is a symlink to the real commondir file.
+      const fakeA = join(main, '.git', 'worktrees', 'linked-fake-commondir')
+      mkdirSync(fakeA)
+      writeFileSync(join(fakeA, 'HEAD'), originalHead)
+      const evilA = join(root, 'evil-commondir')
+      mkdirSync(evilA)
+      writeFileSync(join(evilA, '.git'), `gitdir: ${fakeA}\n`)
+      writeFileSync(join(fakeA, 'gitdir'), `${join(evilA, '.git')}\n`)
+      symlinkSync(join(realGitDir, 'commondir'), join(fakeA, 'commondir'), 'file')
+      const ctxA = await mounted({ mode: 'workspace-write', workspaceRoot: evilA })
+      expect(ctxA.sandboxPolicy.resolve().additionalWritableRoots).toBeUndefined()
+
+      // gitdir backlink file is a symlink to a file naming this workspace's
+      // .git, so following it would otherwise pass the backlink check.
+      const fakeB = join(main, '.git', 'worktrees', 'linked-fake-gitdir')
+      mkdirSync(fakeB)
+      writeFileSync(join(fakeB, 'HEAD'), originalHead)
+      writeFileSync(join(fakeB, 'commondir'), originalCommon)
+      const evilB = join(root, 'evil-gitdir')
+      mkdirSync(evilB)
+      writeFileSync(join(evilB, '.git'), `gitdir: ${fakeB}\n`)
+      const backlinkTarget = join(root, 'backlink-target.txt')
+      writeFileSync(backlinkTarget, `${join(evilB, '.git')}\n`)
+      symlinkSync(backlinkTarget, join(fakeB, 'gitdir'), 'file')
+      const ctxB = await mounted({ mode: 'workspace-write', workspaceRoot: evilB })
+      expect(ctxB.sandboxPolicy.resolve().additionalWritableRoots).toBeUndefined()
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
   })
 })

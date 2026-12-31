@@ -6,7 +6,8 @@
  */
 
 import { spawn, spawnSync } from 'node:child_process'
-import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
+import { createHash } from 'node:crypto'
+import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -37,6 +38,20 @@ function icaclsText(path: string): string {
   const result = spawnSync('icacls', [path], { encoding: 'utf8', timeout: 30_000 })
   expect(result.status, result.stderr).toBe(0)
   return result.stdout.replace(/\r\n/g, '\n').trim()
+}
+
+function pwshOutput(script: string): string {
+  const result = spawnSync('pwsh', ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', script], {
+    encoding: 'utf8', timeout: 30_000,
+  })
+  expect(result.status, result.stderr).toBe(0)
+  return result.stdout.replace(/\r\n/g, '\n').trim()
+}
+
+/** The per-path reversible snapshot file, using the same hash the ACL lock uses. */
+function snapshotFileFor(path: string): string {
+  const hash = createHash('sha256').update(realpathSync.native(path).toLowerCase()).digest('hex').slice(0, 16)
+  return join(tmpdir(), 'dsh-acl-locks', `${hash}.state.json`)
 }
 
 async function waitForFile(path: string, timeoutMs = 30_000): Promise<void> {
@@ -1035,9 +1050,68 @@ TryOpen 'DIRECTORY' '${child}'
       expect(sibling.stdout).toContain('CRASH-RESIDUE-WRITE: DENIED')
       expect(existsSync(join(crashExtra, 'crash-residue.txt'))).toBe(false)
       expect(existsSync(join(crashExtra, 'victim.txt'))).toBe(true)
+
+      // The snapshot still records the killed holder.
+      const snapshotFile = snapshotFileFor(crashExtra)
+      expect(existsSync(snapshotFile)).toBe(true)
+      // A later clean invocation on the same extra root self-heals the dead
+      // holder/orphan SID; its normal exit restores the original DACL + label
+      // and removes the snapshot.
+      const healing = runRunner([
+        '--workspace', crashWorkspace, '--temp', isolatedTemp, '--mode', 'workspace-write',
+        '--extra-writable-root', crashExtra, '--',
+        process.execPath, '-e',
+        "const fs=require('node:fs');fs.writeFileSync(process.argv[1],'healed');console.log('HEAL-RUN: OK')",
+        join(crashExtra, 'healed.txt'),
+      ])
+      expect(healing.status, healing.stderr).toBe(0)
+      expect(healing.stdout).toContain('HEAL-RUN: OK')
+      expect(icaclsText(crashExtra)).toBe(before)
+      expect(existsSync(snapshotFile)).toBe(false)
     } finally {
       if (child.exitCode === null) child.kill()
       await exited.catch(() => undefined)
     }
   }, 120_000)
+
+  it('B1-a: a protected external DACL stays protected with identical SDDL/ACEs after exit', () => {
+    const parentDir = join(scratchRoot, 'protected-parent')
+    mkdirSync(parentDir)
+    // The parent carries an inheritable ACE the child will explicitly exclude.
+    const grantParent = spawnSync('icacls', [parentDir, '/grant', '*S-1-1-0:(OI)(CI)(M)'], { encoding: 'utf8' })
+    expect(grantParent.status, grantParent.stderr).toBe(0)
+    const protectedDir = join(parentDir, 'protected-extra')
+    mkdirSync(protectedDir)
+    const cut = spawnSync('icacls', [protectedDir, '/inheritance:r'], { encoding: 'utf8' })
+    expect(cut.status, cut.stderr).toBe(0)
+    // The directory now has no inherited owner ACE: grant the current user
+    // full control explicitly (WRITE_DAC for the DACL and WRITE_OWNER for the
+    // label SACL), plus a distinct explicit Everyone reader ACE.
+    const currentUserSid = pwshOutput('[System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value')
+    const ownerGrant = spawnSync('icacls', [protectedDir, '/grant', `*${currentUserSid}:(OI)(CI)(F)`], { encoding: 'utf8' })
+    expect(ownerGrant.status, ownerGrant.stderr).toBe(0)
+    const explicit = spawnSync('icacls', [protectedDir, '/grant', '*S-1-1-0:(OI)(CI)(R)'], { encoding: 'utf8' })
+    expect(explicit.status, explicit.stderr).toBe(0)
+
+    const quote = (value: string) => `'${value.replace(/'/g, "''")}'`
+    const sddlScript = `(Get-Acl -LiteralPath ${quote(protectedDir)}).Sddl`
+    const protectedScript = `(Get-Acl -LiteralPath ${quote(protectedDir)}).AreAccessRulesProtected`
+    const beforeIca = icaclsText(protectedDir)
+    const beforeSddl = pwshOutput(sddlScript)
+    const beforeProtected = pwshOutput(protectedScript)
+    expect(beforeProtected.toLowerCase()).toBe('true')
+
+    const result = runRunner([
+      '--workspace', writableDir, '--temp', isolatedTemp, '--mode', 'workspace-write',
+      '--extra-writable-root', protectedDir,
+      '--', process.execPath, '-e',
+      "const fs=require('node:fs');fs.writeFileSync(process.argv[1],'ok');console.log('PROTECTED: OK')",
+      join(protectedDir, 'written.txt'),
+    ])
+    expect(result.status, result.stderr).toBe(0)
+    expect(result.stdout).toContain('PROTECTED: OK')
+    expect(icaclsText(protectedDir)).toBe(beforeIca)
+    expect(pwshOutput(sddlScript)).toBe(beforeSddl)
+    expect(pwshOutput(protectedScript).toLowerCase()).toBe('true')
+  }, 60_000)
 })
